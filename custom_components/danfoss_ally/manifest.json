@@ -13,7 +13,7 @@
         "pydanfossally"
     ],
     "requirements": [
-        "pydanfossally @ git+https://github.com/MTrab/pydanfossally.git@enhancement/window-state-info"
+        "pydanfossally@git+https://github.com/MTrab/pydanfossally.git@enhancement/window-state-info"
     ],
     "version": "2.3.0"
 }
