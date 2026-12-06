@@ -143,7 +143,7 @@ class DanfossAllyExternalTemperatureSensorSelect(DanfossAllyEntity, SelectEntity
 
 
 class DanfossAllyWindowSensorSelect(DanfossAllyEntity, SelectEntity):
-    """Select which HA entity should pause heating when a window is open."""
+    """Select which HA entity supplies the thermostat external window input."""
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:window-open-variant"
@@ -154,6 +154,11 @@ class DanfossAllyWindowSensorSelect(DanfossAllyEntity, SelectEntity):
         """Initialize the window sensor source select."""
         super().__init__(coordinator, device_id)
         self._attr_unique_id = f"window_sensor_source_{device_id}_ally"
+
+    @property
+    def available(self) -> bool:
+        """Return whether the thermostat can use an external window input."""
+        return super().available and self.native_window_detection_enabled()
 
     @property
     def current_option(self) -> str | None:

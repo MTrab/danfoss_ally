@@ -125,17 +125,6 @@ class DanfossAllySwitch(DanfossAllyEntity, SwitchEntity):
         self._attr_unique_id = f"{description.unique_prefix}_{device_id}_ally"
 
     @property
-    def available(self) -> bool:
-        """Return whether the switch should be available."""
-        if (
-            self.entity_description.key == "window_toggle"
-            and self.uses_window_sensor_source()
-        ):
-            return False
-
-        return super().available
-
-    @property
     def is_on(self) -> bool:
         """Return the current switch state."""
         return bool(self.device.get(self.entity_description.key))
@@ -148,6 +137,10 @@ class DanfossAllySwitch(DanfossAllyEntity, SwitchEntity):
                 True,
                 optimistic_updates={self.entity_description.key: True},
             )
+            return
+
+        if self.entity_description.key == "window_toggle":
+            await self.coordinator.async_set_window_detection(self._device_id, True)
             return
 
         await self.coordinator.async_send_commands(
@@ -168,6 +161,10 @@ class DanfossAllySwitch(DanfossAllyEntity, SwitchEntity):
                     "external_sensor_temperature": -80.0,
                 },
             )
+            return
+
+        if self.entity_description.key == "window_toggle":
+            await self.coordinator.async_set_window_detection(self._device_id, False)
             return
 
         await self.coordinator.async_send_commands(
