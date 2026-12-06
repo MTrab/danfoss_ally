@@ -12,6 +12,7 @@ CONF_KEY = "key"
 CONF_SECRET = "secret"
 CONF_EXTERNAL_SENSORS = "external_sensors"
 CONF_WINDOW_SENSORS = "window_sensors"
+CONF_WINDOW_SENSORS_PENDING_CLOSE = "window_sensors_pending_close"
 CONF_ENTITY_ID = "entity_id"
 
 DEFAULT_NAME = "Danfoss"

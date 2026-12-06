@@ -173,8 +173,6 @@ class DanfossAllyBinarySensor(DanfossAllyEntity, BinarySensorEntity):
         if self.entity_description.key == "open_window":
             if not self.native_window_detection_enabled():
                 return False
-            if self.uses_window_sensor_source():
-                return False
 
         return super().available
 

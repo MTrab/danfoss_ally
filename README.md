@@ -87,13 +87,13 @@ This feature reduces heating when a window is open. The thermostat can detect th
 
 When **Open window detection** is turned off, the native **Open window** binary sensor becomes unavailable, and the `Set window open state` service is blocked until the feature is enabled again.
 
-### Window pause automation
+### External window sensors
 
-Radiator thermostats can also pause heating from Home Assistant when a selected window sensor, or a Home Assistant group of window sensors, stays open for more than one minute.
+Choose a Home Assistant window sensor or a group of window sensors in the thermostat's **Window sensor source** select. When the sensor opens or closes, the integration forwards that state to the thermostat's native window input. The thermostat handles heating while keeping its current mode, setpoint, and schedule.
 
-Open the thermostat in Home Assistant, choose the `Window sensor source`, and save the change. When the selected entity stays open for more than one minute, the integration switches the thermostat to pause mode. When it has stayed closed for more than one minute, the previous thermostat mode and target temperature are restored.
+The integration checks the external window state at startup and during regular polling. If the Home Assistant sensor is unavailable, the thermostat keeps its last external window state. Select **Disabled** to clear that input. If the thermostat is offline or window detection is off, the integration clears it when the thermostat can accept it again.
 
-The previous thermostat state is stored persistently, so the pause or restore flow still resumes correctly after a Home Assistant restart. On startup, the integration re-checks the current window sensor state before deciding whether it should pause heating or restore it.
+Turning off **Open window detection** makes **Open window** and **Window sensor source** unavailable. The selected sensor resumes supplying window state when detection is turned back on.
 
 This feature is disabled in `Room Sensor Mode`.
 

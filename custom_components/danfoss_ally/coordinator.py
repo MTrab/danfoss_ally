@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Lock
 import logging
 import math
 import time
@@ -19,7 +20,8 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -28,6 +30,7 @@ from pydanfossally import DanfossAlly, exceptions
 from .const import (
     CONF_EXTERNAL_SENSORS,
     CONF_WINDOW_SENSORS,
+    CONF_WINDOW_SENSORS_PENDING_CLOSE,
     DOMAIN,
     SCAN_INTERVAL,
 )
@@ -44,7 +47,6 @@ RATE_LIMIT_ERROR_MESSAGE = "Danfoss Ally API rate limit reached (HTTP 429)."
 AUTH_FAILED_MESSAGE = (
     "Authentication failed. Check your Consumer Key and Consumer Secret."
 )
-WINDOW_SENSOR_DELAY = 60.0
 EXTERNAL_TEMP_REFRESH_INTERVAL = timedelta(minutes=30)
 WINDOW_RESTORE_STORE_KEY = f"{DOMAIN}_window_restore"
 WINDOW_RESTORE_STORE_VERSION = 1
@@ -164,19 +166,8 @@ class ExternalTempState:
 
 
 @dataclass(slots=True)
-class WindowSensorState:
-    """Track window sensor listener and debounce state for a device."""
-
-    entity_id: str
-    pending_timer: Any | None = None
-    pending_open: bool | None = None
-    startup_listener: Any | None = None
-    unsub_state_listener: Any | None = None
-
-
-@dataclass(slots=True)
 class WindowRestoreState:
-    """Persist the thermostat state that should be restored after window close."""
+    """Thermostat settings saved by the former pause automation."""
 
     mode: str
     target_temperature: float | None
@@ -207,14 +198,17 @@ class DanfossAllyDataUpdateCoordinator(
         self.client = client
         self._pending_writes: dict[str, PendingWrite] = {}
         self._external_temp_states: dict[str, ExternalTempState] = {}
-        self._window_sensor_states: dict[str, WindowSensorState] = {}
+        self._window_lock = Lock()
+        self._window_sensor_unsub: Callable[[], None] | None = None
+        self._window_startup_unsub: Callable[[], None] | None = None
+        self._window_sync_active = False
+        self._window_devices: dict[str, dict[str, Any]] = {}
         self._window_restore_store = Store[dict[str, dict[str, str | float | None]]](
             hass,
             WINDOW_RESTORE_STORE_VERSION,
             WINDOW_RESTORE_STORE_KEY,
         )
         self._window_restore_states: dict[str, WindowRestoreState] = {}
-        self._window_restore_loaded = False
         self._refresh_in_progress = False
         self._runtime_refresh_logging = False
         self.logger = _CoordinatorLoggerAdapter(_LOGGER, self)
@@ -242,28 +236,37 @@ class DanfossAllyDataUpdateCoordinator(
         """Fetch the latest device list."""
         self._refresh_in_progress = True
         try:
-            try:
-                if self.data is None:
-                    devices = await self.client.get_devices()
-                else:
-                    devices = await self.client.refresh_devices()
-            except exceptions.UnauthorizedError as err:
-                raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
-            except (
-                TimeoutError,
-                ConnectionError,
-                exceptions.APIError,
-                exceptions.UnexpectedError,
-            ) as err:
-                raise UpdateFailed(
-                    _describe_api_error(err),
-                    retry_after=_retry_after_for_error(err),
-                ) from err
+            async with self._window_lock:
+                try:
+                    if self.data is None:
+                        devices = await self.client.get_devices()
+                    else:
+                        devices = await self.client.refresh_devices()
+                except exceptions.UnauthorizedError as err:
+                    self._window_devices.clear()
+                    raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
+                except (
+                    TimeoutError,
+                    ConnectionError,
+                    exceptions.APIError,
+                    exceptions.UnexpectedError,
+                ) as err:
+                    self._window_devices.clear()
+                    raise UpdateFailed(
+                        _describe_api_error(err),
+                        retry_after=_retry_after_for_error(err),
+                    ) from err
 
-            if self._is_stale_snapshot(devices):
-                return self.data or devices
-
-            return self._apply_pending_writes(devices)
+                self._window_devices = {
+                    device_id: dict(device) for device_id, device in devices.items()
+                }
+                updated_devices = (
+                    self.data or devices
+                    if self._is_stale_snapshot(devices)
+                    else self._apply_pending_writes(devices)
+                )
+                await self._async_sync_windows()
+                return updated_devices
         finally:
             self._refresh_in_progress = False
 
@@ -555,32 +558,32 @@ class DanfossAllyDataUpdateCoordinator(
         entity_id: str | None,
     ) -> None:
         """Persist the window sensor mapping and apply runtime listeners."""
-        current_map = dict(self.window_sensors_config)
+        async with self._window_lock:
+            current_map = dict(self.window_sensors_config)
+            pending_close = self._window_pending_close
 
-        if entity_id:
-            current_map[device_id] = entity_id
-        else:
-            current_map.pop(device_id, None)
+            if entity_id:
+                current_map[device_id] = entity_id
+                pending_close.discard(device_id)
+            elif current_map.pop(device_id, None):
+                pending_close.add(device_id)
 
-        self.hass.config_entries.async_update_entry(
-            self.config_entry,
-            data={
-                **self.config_entry.data,
-                CONF_WINDOW_SENSORS: current_map,
-            },
-        )
-        self.async_update_listeners()
-
-        if entity_id:
-            await self.async_setup_window_sensor_listeners()
-            await self._async_handle_window_sensor_change(device_id, entity_id)
-            return
-
-        await self.async_disable_window_sensor(device_id)
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data={
+                    **self.config_entry.data,
+                    CONF_WINDOW_SENSORS: current_map,
+                    CONF_WINDOW_SENSORS_PENDING_CLOSE: sorted(pending_close),
+                },
+            )
+            if self._window_sync_active:
+                self._async_track_window_sensors()
+            self.async_update_listeners()
+            await self._async_sync_windows(device_id)
 
     async def async_setup_external_temp_listeners(self) -> None:
         """Set up change listeners and periodic refreshes for external sensors."""
-        from homeassistant.core import Event, callback
+        from homeassistant.core import callback
         from homeassistant.helpers.event import (
             async_track_state_change_event,
             async_track_time_interval,
@@ -766,265 +769,163 @@ class DanfossAllyDataUpdateCoordinator(
         """Public method to unload listeners."""
         await self._async_unload_external_temp_listeners()
 
+    @property
+    def _window_pending_close(self) -> set[str]:
+        """Return the devices that still need their former sensor input cleared."""
+        return set(self.config_entry.data.get(CONF_WINDOW_SENSORS_PENDING_CLOSE, []))
+
     async def async_setup_window_sensor_listeners(self) -> None:
-        """Set up state change listeners for all configured window sensors."""
-        from homeassistant.core import Event, callback
-        from homeassistant.helpers.event import async_track_state_change_event
-
-        await self._async_load_window_restore_states()
-        await self._async_unload_window_sensor_listeners()
-
-        window_sensors = self.window_sensors_config
-        if not window_sensors:
-            return
-
-        _LOGGER.debug(
-            "Setting up window sensor listeners for devices: %s",
-            list(window_sensors.keys()),
-        )
-
-        for device_id, entity_id in window_sensors.items():
-            if not entity_id:
-                continue
-
-            @callback
-            def handle_state_change(
-                event: Event[Any],
-                device_id: str = device_id,
-            ) -> None:
-                """Handle window sensor entity state change."""
-                new_state = event.data.get("new_state")
-                if new_state is None:
-                    return
-                self.hass.async_create_task(
-                    self._async_handle_window_sensor_change(
-                        device_id, event.data["entity_id"]
-                    )
+        """Track Home Assistant window sensors and reconcile their initial states."""
+        async with self._window_lock:
+            await self._async_load_window_restore_states()
+            self._window_sync_active = True
+            self._async_track_window_sensors()
+            if self.hass.state != CoreState.running:
+                self._window_startup_unsub = self.hass.bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STARTED, self._async_handle_hass_started
                 )
+            await self._async_sync_windows()
 
-            unsub = async_track_state_change_event(
-                self.hass,
-                [entity_id],
-                handle_state_change,
+    @callback
+    def _async_track_window_sensors(self) -> None:
+        """Refresh state subscriptions for the current sensor mapping."""
+        if self._window_sensor_unsub:
+            self._window_sensor_unsub()
+            self._window_sensor_unsub = None
+        sensor_ids = set(self.window_sensors_config.values())
+        if sensor_ids:
+            self._window_sensor_unsub = async_track_state_change_event(
+                self.hass, sensor_ids, self._async_handle_window_sensor_change
             )
 
-            self._window_sensor_states[device_id] = WindowSensorState(
-                entity_id=entity_id,
-                pending_timer=None,
-                pending_open=None,
-                startup_listener=None,
-                unsub_state_listener=unsub,
-            )
-            if self.hass.state == CoreState.running:
-                _LOGGER.debug(
-                    "Window sensor %s for device %s is ready for immediate evaluation",
-                    entity_id,
-                    device_id,
-                )
-                self.hass.async_create_task(
-                    self._async_handle_window_sensor_change(device_id, entity_id)
-                )
-                continue
+    async def _async_handle_hass_started(self, _event: Event) -> None:
+        """Reconcile window states once Home Assistant has started."""
+        self._window_startup_unsub = None
+        async with self._window_lock:
+            await self._async_sync_windows()
 
-            @callback
-            def handle_hass_started(
-                _event: Event[Any],
-                device_id: str = device_id,
-                entity_id: str = entity_id,
-            ) -> None:
-                """Evaluate the window sensor when Home Assistant finished startup."""
-                runtime_state = self._window_sensor_states.get(device_id)
-                if runtime_state is None:
-                    return
-
-                runtime_state.startup_listener = None
-                _LOGGER.debug(
-                    "Home Assistant startup complete, evaluating window sensor %s for device %s",
-                    entity_id,
-                    device_id,
-                )
-                self.hass.async_create_task(
-                    self._async_handle_window_sensor_change(device_id, entity_id)
-                )
-
-            self._window_sensor_states[
-                device_id
-            ].startup_listener = self.hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED,
-                handle_hass_started,
-            )
-
-    async def _async_unload_window_sensor_listeners(self) -> None:
-        """Unsubscribe from all configured window sensor listeners."""
-        for state in self._window_sensor_states.values():
-            if state.pending_timer:
-                state.pending_timer()
-            if state.startup_listener:
-                state.startup_listener()
-            if state.unsub_state_listener:
-                state.unsub_state_listener()
-        self._window_sensor_states.clear()
+    async def _async_handle_window_sensor_change(self, event: Event) -> None:
+        """Reconcile all thermostats using the changed sensor."""
+        async with self._window_lock:
+            for device_id, entity_id in self.window_sensors_config.items():
+                if entity_id == event.data["entity_id"]:
+                    await self._async_sync_windows(device_id)
 
     async def async_unload_window_sensor_listeners(self) -> None:
-        """Public method to unload window sensor listeners."""
-        await self._async_unload_window_sensor_listeners()
+        """Stop synchronization and wait for any active window write."""
+        self._window_sync_active = False
+        async with self._window_lock:
+            if self._window_sensor_unsub:
+                self._window_sensor_unsub()
+                self._window_sensor_unsub = None
+            if self._window_startup_unsub:
+                self._window_startup_unsub()
+                self._window_startup_unsub = None
 
-    async def async_disable_window_sensor(self, device_id: str) -> None:
-        """Remove the window sensor listener and restore state if needed."""
-        runtime_state = self._window_sensor_states.pop(device_id, None)
-        if runtime_state:
-            if runtime_state.pending_timer:
-                runtime_state.pending_timer()
-            if runtime_state.startup_listener:
-                runtime_state.startup_listener()
-            if runtime_state.unsub_state_listener:
-                runtime_state.unsub_state_listener()
+    async def _async_sync_windows(self, only_device: str | None = None) -> None:
+        """Reconcile the selected HA sensors with the thermostat external inputs."""
+        if not self._window_sync_active or self.hass.state != CoreState.running:
+            return
 
-        if device_id in self._window_restore_states:
-            await self._async_restore_window_paused_device(device_id)
+        sources = self.window_sensors_config
+        pending_close = self._window_pending_close
+        for device_id in (
+            sources.keys() | pending_close | self._window_restore_states.keys()
+        ):
+            if not self._window_sync_active:
+                break
+            if only_device is not None and device_id != only_device:
+                continue
+            device = self._window_devices.get(device_id)
+            if not device or not device.get("online", True):
+                continue
 
-    async def _async_handle_window_sensor_change(
-        self,
-        device_id: str,
-        entity_id: str,
+            try:
+                await self._async_restore_window_paused_device(device_id, device)
+                pending_write = self._pending_writes.get(device_id)
+                if not device.get("window_toggle") or (
+                    pending_write
+                    and pending_write.expires_at > time.monotonic()
+                    and pending_write.updates.get("window_toggle") is False
+                ):
+                    continue
+
+                reported = device.get("window_state_info")
+                if device_id in pending_close:
+                    if reported != "close":
+                        await self._async_write_window_state(device_id, "close")
+                        continue
+
+                    pending_close.remove(device_id)
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry,
+                        data={
+                            **self.config_entry.data,
+                            CONF_WINDOW_SENSORS_PENDING_CLOSE: sorted(pending_close),
+                        },
+                    )
+                elif source := sources.get(device_id):
+                    state = self._extract_window_open_state(
+                        self.hass.states.get(source)
+                    )
+                    if state is None or reported not in ("open", "close"):
+                        continue
+                    desired = "open" if state else "close"
+                    if desired != reported:
+                        await self._async_write_window_state(device_id, desired)
+            except HomeAssistantError:
+                _LOGGER.warning(
+                    "Unable to synchronize an Ally window input; will retry on the next poll"
+                )
+
+    async def async_set_window_detection(self, device_id: str, enabled: bool) -> None:
+        """Update window detection without racing a native window input write."""
+        async with self._window_lock:
+            await self.async_send_commands(device_id, [("window_toggle", enabled)])
+            self._async_apply_optimistic_updates(device_id, {"window_toggle": enabled})
+            if device := self._window_devices.get(device_id):
+                device["window_toggle"] = enabled
+
+    async def async_set_window_state(self, device_id: str, is_open: bool) -> None:
+        """Send a manual external window command."""
+        async with self._window_lock:
+            if not (self.data or {}).get(device_id, {}).get("window_toggle"):
+                raise HomeAssistantError(
+                    "Window open state can only be set when window open detection is enabled."
+                )
+            await self._async_write_window_state(
+                device_id, "open" if is_open else "close"
+            )
+
+    async def _async_write_window_state(self, device_id: str, value: str) -> None:
+        """Write native window state and remember it until the next status poll."""
+        await self.async_send_commands(device_id, [("window_state_info", value)])
+        if device := self._window_devices.get(device_id):
+            device["window_state_info"] = value
+
+    async def _async_restore_window_paused_device(
+        self, device_id: str, device: dict[str, Any]
     ) -> None:
-        """Debounce window sensor state changes before acting."""
-        state = self.hass.states.get(entity_id)
-        runtime_state = self._window_sensor_states.get(device_id)
-        if runtime_state is None:
-            runtime_state = WindowSensorState(entity_id=entity_id)
-            self._window_sensor_states[device_id] = runtime_state
-
-        if runtime_state.pending_timer:
-            runtime_state.pending_timer()
-            runtime_state.pending_timer = None
-
-        is_open = self._extract_window_open_state(state)
-        if is_open is None:
-            _LOGGER.debug(
-                "Window sensor %s for device %s is unavailable, waiting for the next state update",
-                entity_id,
-                device_id,
-            )
-            runtime_state.pending_open = None
-            return
-
-        _LOGGER.debug(
-            "Window sensor %s for device %s evaluated as %s",
-            entity_id,
-            device_id,
-            "open" if is_open else "closed",
-        )
-
-        if is_open:
-            if device_id in self._window_restore_states:
-                return
-        elif device_id not in self._window_restore_states:
-            return
-
-        runtime_state.pending_open = is_open
-        runtime_state.pending_timer = self._async_schedule_window_action(
-            device_id,
-            entity_id,
-            is_open,
-        )
-
-    def _async_schedule_window_action(
-        self,
-        device_id: str,
-        entity_id: str,
-        is_open: bool,
-    ) -> Any:
-        """Schedule the delayed pause/restore action for one window sensor."""
-        from homeassistant.helpers.event import async_call_later
-
-        async def callback(_now: Any) -> None:
-            current_entity = self.window_sensors_config.get(device_id)
-            runtime_state = self._window_sensor_states.get(device_id)
-            if current_entity != entity_id or runtime_state is None:
-                return
-
-            runtime_state.pending_timer = None
-            runtime_state.pending_open = None
-
-            current_open = self._extract_window_open_state(
-                self.hass.states.get(entity_id)
-            )
-            if current_open is None or current_open != is_open:
-                return
-
-            if current_open:
-                await self._async_pause_device_for_open_window(device_id)
-                return
-
-            await self._async_restore_window_paused_device(device_id)
-
-        return async_call_later(self.hass, WINDOW_SENSOR_DELAY, callback)
-
-    async def _async_pause_device_for_open_window(self, device_id: str) -> None:
-        """Pause a thermostat after the selected window sensor stayed open."""
-        if device_id in self._window_restore_states:
-            return
-
-        snapshot = self._capture_window_restore_state(device_id)
-        if snapshot is None:
-            _LOGGER.warning(
-                "Skipping window pause for %s because the current thermostat state "
-                "could not be captured",
-                device_id,
-            )
-            return
-
-        await self.async_set_mode(
-            device_id,
-            "pause",
-            optimistic_updates={"mode": "pause"},
-        )
-        self._window_restore_states[device_id] = snapshot
-        await self._async_save_window_restore_states()
-
-    async def _async_restore_window_paused_device(self, device_id: str) -> None:
-        """Restore the thermostat state captured before window pause."""
+        """Recover a thermostat left paused by the former window automation."""
         snapshot = self._window_restore_states.get(device_id)
-        if snapshot is None:
+        current_mode = device.get("mode")
+        if snapshot is None or current_mode is None:
             return
 
-        current_mode = self.data.get(device_id, {}).get("mode") if self.data else None
-        if current_mode != "pause":
-            self._window_restore_states.pop(device_id, None)
-            await self._async_save_window_restore_states()
-            return
+        if current_mode == "pause":
+            if snapshot.target_temperature is None:
+                await self.async_set_mode(device_id, snapshot.mode)
+            else:
+                await self.async_set_temperature_for_mode(
+                    device_id, snapshot.target_temperature, snapshot.mode
+                )
 
-        setpoint_code = self._get_setpoint_code_for_mode(snapshot.mode)
-        optimistic_updates: dict[str, Any] = {"mode": snapshot.mode}
-        if snapshot.target_temperature is not None:
-            optimistic_updates[setpoint_code] = snapshot.target_temperature
-            if snapshot.mode == "manual":
-                optimistic_updates["manual_mode_fast"] = snapshot.target_temperature
-
-            await self.async_set_temperature_for_mode(
-                device_id,
-                snapshot.target_temperature,
-                snapshot.mode,
-                optimistic_updates=optimistic_updates,
-            )
-        else:
-            await self.async_set_mode(
-                device_id,
-                snapshot.mode,
-                optimistic_updates=optimistic_updates,
-            )
-
-        self._window_restore_states.pop(device_id, None)
+        self._window_restore_states.pop(device_id)
         await self._async_save_window_restore_states()
 
     async def _async_load_window_restore_states(self) -> None:
         """Load persisted window restore state from Home Assistant storage."""
-        if self._window_restore_loaded:
-            return
-
         stored = await self._window_restore_store.async_load()
-        self._window_restore_loaded = True
         if not stored:
             self._window_restore_states = {}
             return
@@ -1053,58 +954,6 @@ class DanfossAllyDataUpdateCoordinator(
                 for device_id, state in self._window_restore_states.items()
             }
         )
-
-    def _capture_window_restore_state(
-        self, device_id: str
-    ) -> WindowRestoreState | None:
-        """Capture the current thermostat mode and target setpoint for restore."""
-        if self.data is None:
-            return None
-
-        device = self.data.get(device_id)
-        if not device:
-            return None
-
-        mode = device.get("mode")
-        if not isinstance(mode, str):
-            return None
-
-        return WindowRestoreState(
-            mode=mode,
-            target_temperature=self._get_target_temperature_for_mode(device, mode),
-        )
-
-    def _get_target_temperature_for_mode(
-        self,
-        device: dict[str, Any],
-        mode: str,
-    ) -> float | None:
-        """Return the target temperature currently associated with one mode."""
-        setpoint_code = self._get_setpoint_code_for_mode(mode)
-        value = device.get(setpoint_code)
-        if value is None and setpoint_code != "temp_set":
-            value = device.get("temp_set")
-        if value is None:
-            return None
-
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    def _get_setpoint_code_for_mode(self, mode: str) -> str:
-        """Map a Danfoss mode to the related setpoint field."""
-        if mode in {"at_home", "home"}:
-            return "at_home_setting"
-        if mode in {"leaving_home", "away"}:
-            return "leaving_home_setting"
-        if mode == "pause":
-            return "pause_setting"
-        if mode == "holiday":
-            return "holiday_setting"
-        if mode == "manual":
-            return "manual_mode_fast"
-        return "temp_set"
 
     def _is_window_entity(self, state: Any) -> bool:
         """Return whether an entity should be offered as a window source."""
