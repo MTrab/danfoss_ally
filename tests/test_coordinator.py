@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import CoreState, State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pydanfossally import exceptions
@@ -26,7 +29,7 @@ from custom_components.danfoss_ally.coordinator import (
     WindowRestoreState,
     _CoordinatorLoggerAdapter,
 )
-from custom_components.danfoss_ally.const import DOMAIN
+from custom_components.danfoss_ally.const import DOMAIN, SCAN_INTERVAL
 
 
 def test_apply_pending_writes_overlays_stale_polled_values() -> None:
@@ -136,82 +139,75 @@ def test_apply_pending_writes_uses_new_response_timestamp_for_confirmation() -> 
     assert coordinator._pending_writes == {}
 
 
-def test_is_stale_snapshot_rejects_unchanged_response_timestamp() -> None:
-    """Coordinator snapshots should be ignored until the API timestamp changes."""
-    coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
-    coordinator.data = {
-        "device-1": {
-            "mode": "manual",
-            "last_response_time": 101,
-        }
+@pytest.fixture
+def coordinator() -> DanfossAllyDataUpdateCoordinator:
+    """Set up two cached devices and a mocked Ally client."""
+    instance = object.__new__(DanfossAllyDataUpdateCoordinator)
+    instance.client = AsyncMock()
+    instance.data = {
+        "a": {"mode": "manual", "last_response_time": 100},
+        "b": {"mode": "pause", "last_response_time": 100},
     }
-
-    assert coordinator._is_stale_snapshot(
-        {
-            "device-1": {
-                "mode": "at_home",
-                "last_response_time": 101,
-            }
-        }
-    )
-
-
-def test_is_stale_snapshot_accepts_newer_response_timestamp() -> None:
-    """Coordinator snapshots should be accepted once the API timestamp advances."""
-    coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
-    coordinator.data = {
-        "device-1": {
-            "mode": "manual",
-            "last_response_time": 101,
-        }
-    }
-
-    assert not coordinator._is_stale_snapshot(
-        {
-            "device-1": {
-                "mode": "at_home",
-                "last_response_time": 102,
-            }
-        }
-    )
+    instance._pending_writes = {}
+    instance.async_update_listeners = Mock()
+    return instance
 
 
 @pytest.mark.asyncio
-async def test_update_data_uses_bulk_fetch_for_first_refresh() -> None:
-    """First refresh should discover devices via the bulk endpoint."""
-    coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
-    coordinator.client = AsyncMock()
-    coordinator.client.get_devices.return_value = {
-        "device-1": {"mode": "manual", "last_response_time": 100}
-    }
-    coordinator.client.refresh_devices.return_value = {}
+async def test_poll_only_fetches_device_list(coordinator) -> None:
+    """Startup and scheduled polls each need one list request."""
+    assert timedelta(minutes=8) == SCAN_INTERVAL
+    coordinator.client.get_devices.return_value = coordinator.data
     coordinator.data = None
-    coordinator._pending_writes = {}
+    coordinator.data = await coordinator._async_update_data()
+    assert coordinator.data["a"]["mode"] == "manual"
+    assert coordinator.data is not coordinator.client.get_devices.return_value
 
-    devices = await coordinator._async_update_data()
-
-    assert devices["device-1"]["mode"] == "manual"
-    coordinator.client.get_devices.assert_awaited_once()
+    assert await coordinator._async_update_data() == coordinator.data
+    assert coordinator.client.get_devices.await_count == 2
     coordinator.client.refresh_devices.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_update_data_uses_per_device_refresh_after_initial_load() -> None:
-    """Subsequent refreshes should use per-device reads."""
-    coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
-    coordinator.client = AsyncMock()
-    coordinator.client.get_devices.return_value = {}
-    coordinator.client.refresh_devices.return_value = {
-        "device-1": {"mode": "manual", "last_response_time": 101}
+async def test_unchanged_list_keeps_cached_state(coordinator) -> None:
+    """Ignore changed values with the same list timestamp."""
+    coordinator.client.get_devices.return_value = {
+        "a": {"mode": "pause", "last_response_time": 100},
+        "b": {"mode": "manual", "last_response_time": 101},
     }
-    coordinator.data = {"device-1": {"mode": "manual", "last_response_time": 100}}
-    coordinator._pending_writes = {}
-
     devices = await coordinator._async_update_data()
+    assert devices["a"]["mode"] == "manual"
+    assert devices["b"]["mode"] == "manual"
 
-    assert devices["device-1"]["last_response_time"] == 101
-    coordinator.client.refresh_devices.assert_awaited_once()
-    coordinator.client.get_devices.assert_not_called()
+
+@pytest.mark.asyncio
+async def test_poll_during_write(coordinator) -> None:
+    """An older list can still contain updates for the other device."""
+    response = asyncio.get_running_loop().create_future()
+
+    async def get_devices():
+        return await response
+
+    coordinator.client.get_devices.side_effect = get_devices
+    poll = asyncio.create_task(coordinator._async_update_data())
+    await asyncio.sleep(0)
+    coordinator.client.refresh_device_status.return_value = {
+        "mode": "pause",
+        "last_response_time": 102,
+        "battery": 90,
+    }
+    await coordinator.async_set_mode("a", "pause", optimistic_updates={"mode": "pause"})
+    assert coordinator._pending_writes == {}
+    response.set_result(
+        {
+            "a": {"mode": "manual", "last_response_time": 101},
+            "b": {"mode": "manual", "last_response_time": 101},
+        }
+    )
+
+    devices = await poll
+    assert devices["a"]["battery"] == 90
+    assert devices["b"]["mode"] == "manual"
 
 
 @pytest.mark.asyncio
@@ -245,20 +241,42 @@ async def test_update_data_sets_retry_after_by_error_type(
 
 
 @pytest.mark.asyncio
-async def test_run_write_does_not_request_refresh_after_success() -> None:
-    """Writes should rely on optimistic state instead of forcing a full refresh."""
-    coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
-    coordinator._async_apply_optimistic_updates = lambda *_args, **_kwargs: None
-    coordinator.async_request_refresh = AsyncMock()
+async def test_write_refreshes_only_changed_device(coordinator) -> None:
+    """Read back the device even for commands without optimistic updates."""
+    other = coordinator.data["b"]
+    coordinator.client.refresh_device_status.return_value = {
+        "mode": "pause",
+        "last_response_time": 101,
+    }
+    await coordinator.async_set_mode("a", "pause")
 
-    await coordinator._async_run_write(
-        "device-1",
-        AsyncMock(return_value=True)(),
-        optimistic_updates=None,
-        error_message="boom",
-    )
+    coordinator.client.refresh_device_status.assert_awaited_once_with("a")
+    coordinator.client.get_devices.assert_not_called()
+    coordinator.client.refresh_devices.assert_not_called()
+    assert coordinator.data["a"]["mode"] == "pause"
+    assert coordinator.data["b"] is other
+    coordinator.async_update_listeners.assert_called_once()
 
-    coordinator.async_request_refresh.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_rejected_write_skips_status(coordinator) -> None:
+    """A rejected command leaves the previous state intact."""
+    coordinator.client.set_mode.return_value = False
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_set_mode(
+            "a", "pause", optimistic_updates={"mode": "pause"}
+        )
+    coordinator.client.refresh_device_status.assert_not_called()
+    assert coordinator.data["a"]["mode"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_status_timeout_after_write(coordinator) -> None:
+    """A failed read does not invalidate an accepted command."""
+    coordinator.client.refresh_device_status.side_effect = TimeoutError()
+    await coordinator.async_set_mode("a", "pause", optimistic_updates={"mode": "pause"})
+    assert coordinator.data["a"]["mode"] == "pause"
+    coordinator.client.get_devices.assert_not_called()
 
 
 @pytest.mark.asyncio

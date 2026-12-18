@@ -243,10 +243,7 @@ class DanfossAllyDataUpdateCoordinator(
         self._refresh_in_progress = True
         try:
             try:
-                if self.data is None:
-                    devices = await self.client.get_devices()
-                else:
-                    devices = await self.client.refresh_devices()
+                devices = await self.client.get_devices()
             except exceptions.UnauthorizedError as err:
                 raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
             except (
@@ -260,10 +257,14 @@ class DanfossAllyDataUpdateCoordinator(
                     retry_after=_retry_after_for_error(err),
                 ) from err
 
-            if self._is_stale_snapshot(devices):
-                return self.data or devices
-
-            return self._apply_pending_writes(devices)
+            # A status read can be newer than the list for just one device.
+            snapshot = {
+                device_id: self.data[device_id]
+                if self._is_stale_device(device_id, device)
+                else device
+                for device_id, device in devices.items()
+            }
+            return self._apply_pending_writes(snapshot)
         finally:
             self._refresh_in_progress = False
 
@@ -1185,9 +1186,6 @@ class DanfossAllyDataUpdateCoordinator(
         error_message: str,
     ) -> None:
         """Execute a write request, apply optimistic state and refresh."""
-        if optimistic_updates:
-            self._async_apply_optimistic_updates(device_id, optimistic_updates)
-
         try:
             result = await request
         except exceptions.UnauthorizedError as err:
@@ -1205,22 +1203,39 @@ class DanfossAllyDataUpdateCoordinator(
         if result is False:
             raise HomeAssistantError(error_message)
 
-        # Writes rely on optimistic state until the next scheduled poll.
+        if optimistic_updates:
+            self._register_pending_write(device_id, optimistic_updates)
+            if self.data is not None:
+                device = {**self.data.get(device_id, {}), **optimistic_updates}
+                self._publish_device(device_id, device)
 
-    def _async_apply_optimistic_updates(
-        self,
-        device_id: str,
-        updates: dict[str, Any],
-    ) -> None:
-        """Update cached data immediately after a successful local write."""
-        self._register_pending_write(device_id, updates)
-
-        if self.data is None:
+        try:
+            status = await self.client.refresh_device_status(device_id)
+        except exceptions.UnauthorizedError as err:
+            raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
+        except (
+            TimeoutError,
+            ConnectionError,
+            exceptions.APIError,
+            exceptions.UnexpectedError,
+        ) as err:
+            _LOGGER.warning(
+                "Command accepted but status refresh failed: %s",
+                _describe_api_error(err),
+            )
             return
 
-        new_data = {**self.data}
-        new_data[device_id] = {**self.data.get(device_id, {}), **updates}
-        self.async_set_updated_data(new_data)
+        if status is None or self._is_stale_device(device_id, status):
+            return
+
+        updated = self._apply_pending_writes({device_id: status})
+        self._publish_device(device_id, updated[device_id])
+
+    def _publish_device(self, device_id: str, device: dict[str, Any]) -> None:
+        """Notify listeners without resetting the device list polling timer."""
+        if self.data is not None and device_id in self.data:
+            self.data = {**self.data, device_id: device}
+            self.async_update_listeners()
 
     def _register_pending_write(self, device_id: str, updates: dict[str, Any]) -> None:
         """Record optimistic updates until the polled state reflects them."""
@@ -1333,35 +1348,8 @@ class DanfossAllyDataUpdateCoordinator(
 
         return None
 
-    def _is_stale_snapshot(self, devices: dict[str, dict[str, Any]]) -> bool:
-        """Return whether a polled snapshot should be ignored entirely."""
-        if not self.data:
-            return False
-
-        incoming_response_time = self._get_snapshot_response_time(devices)
-        current_response_time = self._get_snapshot_response_time(self.data)
-
-        if incoming_response_time is None or current_response_time is None:
-            return False
-
-        return incoming_response_time <= current_response_time
-
-    def _get_snapshot_response_time(
-        self,
-        devices: dict[str, dict[str, Any]],
-    ) -> int | None:
-        """Return the newest response timestamp found in one snapshot."""
-        response_times = [
-            response_time
-            for device in devices.values()
-            if (
-                response_time := self._coerce_response_time(
-                    device.get("last_response_time")
-                )
-            )
-            is not None
-        ]
-        if not response_times:
-            return None
-
-        return max(response_times)
+    def _is_stale_device(self, device_id: str, device: dict[str, Any]) -> bool:
+        """Ignore responses no newer than the cached state for this device."""
+        current = self._get_device_response_time(device_id)
+        incoming = self._coerce_response_time(device.get("last_response_time"))
+        return current is not None and incoming is not None and incoming <= current
