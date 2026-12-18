@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from custom_components.danfoss_ally.switch import (
@@ -99,25 +101,26 @@ async def test_turning_on_radiator_covered_uses_specialized_helper() -> None:
 
 
 @pytest.mark.asyncio
-async def test_other_switches_keep_generic_command_flow() -> None:
-    """Non-radiator switches should continue using generic commands."""
+async def test_window_toggle_delegates_to_coordinator() -> None:
+    """The switch should use the coordinator's serialized window write."""
     coordinator = FakeCoordinator({"device-1": make_device(window_toggle=False)})
+    coordinator.async_set_window_detection = AsyncMock()
     entity = make_switch(coordinator, "window_toggle")
 
     await entity.async_turn_on()
+    await entity.async_turn_off()
 
-    assert coordinator.command_calls == [
-        ("device-1", [("window_toggle", True)], {"window_toggle": True})
-    ]
+    coordinator.async_set_window_detection.assert_any_await("device-1", True)
+    coordinator.async_set_window_detection.assert_awaited_with("device-1", False)
 
 
-def test_window_toggle_becomes_unavailable_when_window_source_is_configured() -> None:
-    """Native window detection switch should become unavailable when HA window source is used."""
+def test_window_toggle_stays_available_when_window_source_is_configured() -> None:
+    """An online thermostat can toggle detection with a configured HA sensor."""
     coordinator = FakeCoordinator({"device-1": make_device(window_toggle=False)})
     coordinator._window_sensor_entity_id = "binary_sensor.window"
     entity = make_switch(coordinator, "window_toggle")
 
-    assert entity.available is False
+    assert entity.available is True
 
 
 @pytest.mark.asyncio

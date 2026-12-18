@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Event as AsyncEvent, Lock, create_task
 import logging
 import time
 from types import SimpleNamespace
@@ -9,7 +10,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import CoreState, State
+from homeassistant.core import CoreState, Event, State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pydanfossally import exceptions
@@ -26,7 +28,11 @@ from custom_components.danfoss_ally.coordinator import (
     WindowRestoreState,
     _CoordinatorLoggerAdapter,
 )
-from custom_components.danfoss_ally.const import DOMAIN
+from custom_components.danfoss_ally.const import (
+    CONF_WINDOW_SENSORS,
+    CONF_WINDOW_SENSORS_PENDING_CLOSE,
+    DOMAIN,
+)
 
 
 def test_apply_pending_writes_overlays_stale_polled_values() -> None:
@@ -180,6 +186,9 @@ def test_is_stale_snapshot_accepts_newer_response_timestamp() -> None:
 async def test_update_data_uses_bulk_fetch_for_first_refresh() -> None:
     """First refresh should discover devices via the bulk endpoint."""
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
+    coordinator._window_lock = Lock()
+    coordinator._window_devices = {}
+    coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.return_value = {
         "device-1": {"mode": "manual", "last_response_time": 100}
@@ -199,6 +208,9 @@ async def test_update_data_uses_bulk_fetch_for_first_refresh() -> None:
 async def test_update_data_uses_per_device_refresh_after_initial_load() -> None:
     """Subsequent refreshes should use per-device reads."""
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
+    coordinator._window_lock = Lock()
+    coordinator._window_devices = {}
+    coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.return_value = {}
     coordinator.client.refresh_devices.return_value = {
@@ -233,6 +245,9 @@ async def test_update_data_sets_retry_after_by_error_type(
 ) -> None:
     """Coordinator retries should back off differently by failure type."""
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
+    coordinator._window_lock = Lock()
+    coordinator._window_devices = {}
+    coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.side_effect = side_effect
     coordinator.data = None
@@ -413,189 +428,276 @@ class FakeBus:
         return Mock()
 
 
-def make_window_coordinator(
-    *,
-    device: dict | None = None,
-    state: State | None = None,
-    hass_state: CoreState = CoreState.running,
-) -> DanfossAllyDataUpdateCoordinator:
-    """Create a small coordinator stub for window pause tests."""
+@pytest.fixture
+def window_coordinator() -> DanfossAllyDataUpdateCoordinator:
+    """Create a coordinator with mocked Home Assistant storage and cloud commands."""
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
     coordinator.data = {
-        "device-1": device or {"mode": "manual", "manual_mode_fast": 21.0}
+        "device-1": {
+            "online": True,
+            "window_toggle": True,
+            "window_state_info": "close",
+            "window_open": True,
+            "mode": "manual",
+            "manual_mode_fast": 21.0,
+        }
     }
-    coordinator._pending_writes = {}
-    coordinator._external_temp_states = {}
-    coordinator._window_sensor_states = {}
+    coordinator._window_devices = {"device-1": coordinator.data["device-1"].copy()}
+    coordinator._window_lock = Lock()
+    coordinator._window_sync_active = True
+    coordinator._window_sensor_unsub = None
+    coordinator._window_startup_unsub = None
     coordinator._window_restore_states = {}
-    coordinator._window_restore_loaded = True
+    coordinator._pending_writes = {}
     coordinator._window_restore_store = AsyncMock()
+    coordinator._window_restore_store.async_load.return_value = None
     coordinator.config_entry = SimpleNamespace(
-        data={"window_sensors": {"device-1": "binary_sensor.window"}},
+        data={CONF_WINDOW_SENSORS: {"device-1": "binary_sensor.window"}},
     )
-    bus = FakeBus()
+
+    def update_entry(entry, *, data):
+        entry.data = data
+
     coordinator.hass = SimpleNamespace(
         states=FakeStates(
-            {"binary_sensor.window": state or State("binary_sensor.window", "on")}
+            {"binary_sensor.window": State("binary_sensor.window", "on")}
         ),
-        state=hass_state,
-        bus=bus,
-        config_entries=SimpleNamespace(async_update_entry=Mock()),
-        async_create_task=lambda coro: coro,
+        state=CoreState.running,
+        bus=FakeBus(),
+        config_entries=SimpleNamespace(
+            async_update_entry=Mock(side_effect=update_entry)
+        ),
     )
+    coordinator.client = AsyncMock()
+    coordinator.async_update_listeners = Mock()
     return coordinator
 
 
-@pytest.mark.asyncio
-async def test_pause_device_for_open_window_stores_previous_state() -> None:
-    """Open windows should switch the thermostat to pause and persist restore data."""
-    coordinator = make_window_coordinator()
-    coordinator.async_set_mode = AsyncMock()
-    coordinator._async_save_window_restore_states = AsyncMock()
-
-    await coordinator._async_pause_device_for_open_window("device-1")
-
-    coordinator.async_set_mode.assert_awaited_once_with(
-        "device-1",
-        "pause",
-        optimistic_updates={"mode": "pause"},
-    )
-    assert coordinator._window_restore_states == {
-        "device-1": WindowRestoreState(mode="manual", target_temperature=21.0)
-    }
-    coordinator._async_save_window_restore_states.assert_awaited_once()
+def window_event() -> Event:
+    """Create a change event for the configured sensor."""
+    return Event("state_changed", {"entity_id": "binary_sensor.window"})
 
 
 @pytest.mark.asyncio
-async def test_restore_window_paused_device_restores_previous_mode_and_temperature() -> (
-    None
+async def test_window_sensor_writes_open_and_close_without_changing_mode(
+    window_coordinator,
 ):
-    """Closing the window should restore the saved thermostat state."""
-    coordinator = make_window_coordinator(
-        device={"mode": "pause", "pause_setting": 7.0, "manual_mode_fast": 21.0}
+    """Use the external input even if the thermostat reports overall window open."""
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+    window_coordinator.client.send_command.assert_awaited_once_with(
+        "device-1", [("window_state_info", "open")]
     )
-    coordinator._window_restore_states = {
-        "device-1": WindowRestoreState(mode="manual", target_temperature=21.0)
-    }
-    coordinator.async_set_temperature_for_mode = AsyncMock()
-    coordinator.async_set_mode = AsyncMock()
-    coordinator._async_save_window_restore_states = AsyncMock()
 
-    await coordinator._async_restore_window_paused_device("device-1")
-
-    coordinator.async_set_temperature_for_mode.assert_awaited_once_with(
-        "device-1",
-        21.0,
-        "manual",
-        optimistic_updates={"mode": "manual", "manual_mode_fast": 21.0},
+    window_coordinator.hass.states._states["binary_sensor.window"] = State(
+        "binary_sensor.window", "off"
     )
-    coordinator.async_set_mode.assert_not_called()
-    assert coordinator._window_restore_states == {}
-    coordinator._async_save_window_restore_states.assert_awaited_once()
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+
+    window_coordinator.client.send_command.assert_awaited_with(
+        "device-1", [("window_state_info", "close")]
+    )
+    assert window_coordinator.data["device-1"]["mode"] == "manual"
+    window_coordinator.client.set_mode.assert_not_awaited()
+    window_coordinator.client.set_temperature_for_mode.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_restore_window_paused_device_discards_stale_snapshot_if_user_resumed() -> (
-    None
+@pytest.mark.parametrize("sensor_state", ["unknown", "unavailable", "off"])
+async def test_window_sync_skips_unavailable_or_matching_sensor(
+    window_coordinator, sensor_state
 ):
-    """Manual user changes should win over an old stored restore snapshot."""
-    coordinator = make_window_coordinator(
-        device={"mode": "manual", "manual_mode_fast": 20.0}
+    """Only a known state that differs from the external input causes a write."""
+    window_coordinator.hass.states._states["binary_sensor.window"] = State(
+        "binary_sensor.window", sensor_state
     )
-    coordinator._window_restore_states = {
-        "device-1": WindowRestoreState(mode="at_home", target_temperature=19.0)
-    }
-    coordinator.async_set_temperature_for_mode = AsyncMock()
-    coordinator._async_save_window_restore_states = AsyncMock()
-
-    await coordinator._async_restore_window_paused_device("device-1")
-
-    coordinator.async_set_temperature_for_mode.assert_not_called()
-    assert coordinator._window_restore_states == {}
-    coordinator._async_save_window_restore_states.assert_awaited_once()
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+    window_coordinator.client.send_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_handle_window_sensor_change_schedules_pause_for_current_open_state() -> (
-    None
+async def test_window_poll_reconciles_after_reconnect_and_detection_enabled(
+    window_coordinator,
 ):
-    """Current open sensor state should schedule a pause action."""
-    coordinator = make_window_coordinator(state=State("binary_sensor.window", "on"))
-    cancel_callback = Mock()
-    coordinator._async_schedule_window_action = Mock(return_value=cancel_callback)
+    """Poll using the external state from the new API response."""
+    client = window_coordinator.client
+    client.refresh_devices.side_effect = [
+        {
+            "device-1": {
+                "online": False,
+                "window_toggle": True,
+                "window_state_info": "close",
+            }
+        },
+        {
+            "device-1": {
+                "online": True,
+                "window_toggle": False,
+                "window_state_info": "close",
+            }
+        },
+        {"device-1": {"online": True, "window_toggle": True}},
+        {
+            "device-1": {
+                "online": True,
+                "window_toggle": True,
+                "window_state_info": "close",
+            }
+        },
+        {
+            "device-1": {
+                "online": True,
+                "window_toggle": True,
+                "window_state_info": "open",
+            }
+        },
+    ]
+    for _ in range(3):
+        await window_coordinator._async_update_data()
+    client.send_command.assert_not_awaited()
 
-    await coordinator._async_handle_window_sensor_change(
-        "device-1",
-        "binary_sensor.window",
+    await window_coordinator._async_update_data()
+    await window_coordinator._async_update_data()
+    client.send_command.assert_awaited_once_with(
+        "device-1", [("window_state_info", "open")]
     )
-
-    coordinator._async_schedule_window_action.assert_called_once_with(
-        "device-1",
-        "binary_sensor.window",
-        True,
-    )
-    assert coordinator._window_sensor_states["device-1"].pending_open is True
     assert (
-        coordinator._window_sensor_states["device-1"].pending_timer is cancel_callback
+        window_coordinator.get_window_sensor_entity_id("device-1")
+        == "binary_sensor.window"
     )
 
 
 @pytest.mark.asyncio
-async def test_handle_window_sensor_change_schedules_restore_for_current_closed_state() -> (
-    None
+async def test_removing_window_sensor_persists_close_until_reported_closed(
+    window_coordinator,
 ):
-    """A closed sensor at startup should schedule restore when pause state exists."""
-    coordinator = make_window_coordinator(state=State("binary_sensor.window", "off"))
-    coordinator._window_restore_states = {
-        "device-1": WindowRestoreState(mode="manual", target_temperature=21.0)
+    """Keep cleanup pending while detection is off or the API rejects the write."""
+    client = window_coordinator.client
+    window_coordinator._window_devices["device-1"]["window_toggle"] = False
+    await window_coordinator.async_set_window_sensor_entity("device-1", None)
+    assert window_coordinator.config_entry.data[CONF_WINDOW_SENSORS] == {}
+    assert window_coordinator.config_entry.data[CONF_WINDOW_SENSORS_PENDING_CLOSE] == [
+        "device-1"
+    ]
+    client.send_command.assert_not_awaited()
+
+    client.refresh_devices.return_value = {
+        "device-1": {
+            "online": True,
+            "window_toggle": True,
+            "window_state_info": "open",
+        },
     }
-    cancel_callback = Mock()
-    coordinator._async_schedule_window_action = Mock(return_value=cancel_callback)
+    client.send_command.side_effect = [False, True]
+    await window_coordinator._async_update_data()
+    assert window_coordinator.config_entry.data[CONF_WINDOW_SENSORS_PENDING_CLOSE] == [
+        "device-1"
+    ]
+    await window_coordinator._async_update_data()
+    assert window_coordinator.config_entry.data[CONF_WINDOW_SENSORS_PENDING_CLOSE] == [
+        "device-1"
+    ]
+    client.refresh_devices.return_value["device-1"]["window_state_info"] = "close"
+    await window_coordinator._async_update_data()
+    await window_coordinator._async_update_data()
 
-    await coordinator._async_handle_window_sensor_change(
-        "device-1",
-        "binary_sensor.window",
+    assert window_coordinator.config_entry.data[CONF_WINDOW_SENSORS_PENDING_CLOSE] == []
+    assert client.send_command.await_count == 2
+    client.send_command.assert_awaited_with(
+        "device-1", [("window_state_info", "close")]
     )
-
-    coordinator._async_schedule_window_action.assert_called_once_with(
-        "device-1",
-        "binary_sensor.window",
-        False,
-    )
-    assert coordinator._window_sensor_states["device-1"].pending_open is False
 
 
 @pytest.mark.asyncio
-async def test_setup_window_sensor_listeners_waits_for_hass_started_event() -> None:
-    """Initial window evaluation should wait until Home Assistant startup is complete."""
-    coordinator = make_window_coordinator(hass_state=CoreState.starting)
-    coordinator._async_load_window_restore_states = AsyncMock()
-    coordinator._async_unload_window_sensor_listeners = AsyncMock()
-    coordinator._async_handle_window_sensor_change = AsyncMock()
+async def test_window_sensor_change_during_poll_write_uses_latest_sensor_state(
+    window_coordinator,
+):
+    """Serialize event and poll writes so a pending open cannot overwrite close."""
+    write_started = AsyncEvent()
+    release_write = AsyncEvent()
 
+    async def send_command(device_id, commands):
+        if commands == [("window_state_info", "open")]:
+            write_started.set()
+            await release_write.wait()
+        return True
+
+    client = window_coordinator.client
+    client.refresh_devices.return_value = window_coordinator.data
+    client.send_command.side_effect = send_command
+    refresh = create_task(window_coordinator._async_update_data())
+    await write_started.wait()
+    window_coordinator.hass.states._states["binary_sensor.window"] = State(
+        "binary_sensor.window", "off"
+    )
+    event = create_task(
+        window_coordinator._async_handle_window_sensor_change(window_event())
+    )
+    release_write.set()
+    await refresh
+    await event
+
+    assert client.send_command.await_count == 2
+    client.send_command.assert_awaited_with(
+        "device-1", [("window_state_info", "close")]
+    )
+
+
+@pytest.mark.asyncio
+async def test_window_sensor_waits_for_home_assistant_startup(window_coordinator):
+    """Apply the initial sensor value after Home Assistant startup."""
+    window_coordinator.hass.state = CoreState.starting
     with patch(
-        "homeassistant.helpers.event.async_track_state_change_event",
+        "custom_components.danfoss_ally.coordinator.async_track_state_change_event",
         return_value=Mock(),
     ):
-        await coordinator.async_setup_window_sensor_listeners()
+        await window_coordinator.async_setup_window_sensor_listeners()
 
-    coordinator._async_handle_window_sensor_change.assert_not_called()
-    assert coordinator.hass.bus.listen_once_calls
-    event_type, _callback = coordinator.hass.bus.listen_once_calls[0]
+    window_coordinator.client.send_command.assert_not_awaited()
+    event_type, callback = window_coordinator.hass.bus.listen_once_calls[0]
     assert event_type == EVENT_HOMEASSISTANT_STARTED
+    window_coordinator.hass.state = CoreState.running
+    await callback(Event(event_type))
+    window_coordinator.client.send_command.assert_awaited_once_with(
+        "device-1", [("window_state_info", "open")]
+    )
 
 
 @pytest.mark.asyncio
-async def test_set_window_sensor_entity_updates_runtime_listeners_immediately() -> None:
-    """Changing the window source should notify entities immediately."""
-    coordinator = make_window_coordinator()
-    coordinator.async_update_listeners = Mock()
-    coordinator.async_setup_window_sensor_listeners = AsyncMock()
-    coordinator._async_handle_window_sensor_change = AsyncMock()
+@pytest.mark.parametrize("mode", ["pause", "manual"])
+async def test_upgrade_restores_only_a_legacy_pause(window_coordinator, mode):
+    """Recover a legacy pause once, preserving user changes made since the pause."""
+    window_coordinator._window_devices["device-1"]["mode"] = mode
+    window_coordinator._window_restore_states = {
+        "device-1": WindowRestoreState(mode="at_home", target_temperature=19.0),
+    }
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+    await window_coordinator._async_handle_window_sensor_change(window_event())
 
-    await coordinator.async_set_window_sensor_entity(
-        "device-1",
-        "binary_sensor.window",
-    )
+    if mode == "pause":
+        window_coordinator.client.set_temperature_for_mode.assert_awaited_once_with(
+            "device-1", 19.0, "at_home"
+        )
+    else:
+        window_coordinator.client.set_temperature_for_mode.assert_not_awaited()
+    window_coordinator._window_restore_store.async_save.assert_awaited_once_with({})
 
-    coordinator.async_update_listeners.assert_called_once()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_manual_window_command_respects_detection_switch(
+    window_coordinator, enabled
+):
+    """Keep the manual action functional while serializing its writes with automation."""
+    window_coordinator.data["device-1"]["window_toggle"] = enabled
+    if enabled:
+        await window_coordinator.async_set_window_state("device-1", True)
+        window_coordinator.client.send_command.assert_awaited_once_with(
+            "device-1", [("window_state_info", "open")]
+        )
+    else:
+        with pytest.raises(
+            HomeAssistantError, match="when window open detection is enabled"
+        ):
+            await window_coordinator.async_set_window_state("device-1", True)
+        window_coordinator.client.send_command.assert_not_awaited()

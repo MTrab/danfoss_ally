@@ -97,3 +97,30 @@ def test_danfoss_entity_becomes_unavailable_when_device_disappears() -> None:
     assert entity.available is False
     assert entity.device == {}
     assert entity.device_info["name"] == "device-1"
+
+
+def test_window_entities_follow_detection_toggle_with_configured_source() -> None:
+    """Keep the saved source while making both window entities unavailable."""
+    from custom_components.danfoss_ally.binary_sensor import (
+        BINARY_SENSORS,
+        DanfossAllyBinarySensor,
+    )
+    from custom_components.danfoss_ally.select import DanfossAllyWindowSensorSelect
+
+    coordinator = FakeCoordinator(
+        {"device-1": {"online": True, "window_toggle": False, "window_open": True}}
+    )
+    coordinator.get_window_sensor_entity_id = lambda _device_id: "binary_sensor.window"
+    description = next(item for item in BINARY_SENSORS if item.key == "open_window")
+    window = DanfossAllyBinarySensor(coordinator, "device-1", description)
+    source = DanfossAllyWindowSensorSelect(coordinator, "device-1")
+
+    assert not window.available
+    assert not source.available
+    assert source.current_option == "binary_sensor.window"
+
+    coordinator.data["device-1"]["window_toggle"] = True
+
+    assert window.available
+    assert window.is_on
+    assert source.available
