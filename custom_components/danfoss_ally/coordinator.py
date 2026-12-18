@@ -1211,8 +1211,11 @@ class DanfossAllyDataUpdateCoordinator(
 
         try:
             status = await self.client.refresh_device_status(device_id)
-        except exceptions.UnauthorizedError as err:
-            raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
+        except exceptions.UnauthorizedError:
+            # The command succeeded. Let the caller persist any restore settings.
+            if self.config_entry is not None:
+                self.config_entry.async_start_reauth(self.hass)
+            return
         except (
             TimeoutError,
             ConnectionError,

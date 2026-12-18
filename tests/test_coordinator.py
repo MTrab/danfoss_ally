@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import CoreState, State
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pydanfossally import exceptions
@@ -482,6 +482,50 @@ async def test_pause_device_for_open_window_stores_previous_state() -> None:
         "device-1": WindowRestoreState(mode="manual", target_temperature=21.0)
     }
     coordinator._async_save_window_restore_states.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_window_pause_survives_unauthorized_status_read() -> None:
+    """Keep the restore settings when only the status read requires reauth."""
+    coordinator = make_window_coordinator()
+    coordinator.client = AsyncMock()
+    coordinator.client.set_mode.return_value = True
+    coordinator.client.refresh_device_status.side_effect = [
+        exceptions.UnauthorizedError(),
+        {"mode": "manual", "manual_mode_fast": 21.0},
+    ]
+    coordinator.config_entry.async_start_reauth = Mock()
+    coordinator.async_update_listeners = Mock()
+
+    await coordinator._async_pause_device_for_open_window("device-1")
+
+    coordinator.config_entry.async_start_reauth.assert_called_once_with(
+        coordinator.hass
+    )
+    coordinator._window_restore_store.async_save.assert_awaited_once_with(
+        {"device-1": {"mode": "manual", "target_temperature": 21.0}}
+    )
+
+    await coordinator._async_restore_window_paused_device("device-1")
+
+    coordinator.client.set_temperature_for_mode.assert_awaited_once_with(
+        "device-1", 21.0, "manual"
+    )
+    coordinator._window_restore_store.async_save.assert_awaited_with({})
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_pause_does_not_save_restore_state() -> None:
+    """An unauthorized command never paused the thermostat."""
+    coordinator = make_window_coordinator()
+    coordinator.client = AsyncMock()
+    coordinator.client.set_mode.side_effect = exceptions.UnauthorizedError()
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_pause_device_for_open_window("device-1")
+
+    coordinator.client.refresh_device_status.assert_not_called()
+    coordinator._window_restore_store.async_save.assert_not_called()
 
 
 @pytest.mark.asyncio
