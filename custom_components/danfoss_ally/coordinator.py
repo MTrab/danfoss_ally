@@ -199,6 +199,7 @@ class DanfossAllyDataUpdateCoordinator(
         self._pending_writes: dict[str, PendingWrite] = {}
         self._external_temp_states: dict[str, ExternalTempState] = {}
         self._window_lock = Lock()
+        self._device_read_lock = Lock()
         self._window_sensor_unsub: Callable[[], None] | None = None
         self._window_startup_unsub: Callable[[], None] | None = None
         self._window_sync_active = False
@@ -238,10 +239,9 @@ class DanfossAllyDataUpdateCoordinator(
         try:
             async with self._window_lock:
                 try:
-                    if self.data is None:
+                    # Both list and status reads mutate the client's device cache.
+                    async with self._device_read_lock:
                         devices = await self.client.get_devices()
-                    else:
-                        devices = await self.client.refresh_devices()
                 except exceptions.UnauthorizedError as err:
                     self._window_devices.clear()
                     raise ConfigEntryAuthFailed(AUTH_FAILED_MESSAGE) from err
@@ -260,13 +260,16 @@ class DanfossAllyDataUpdateCoordinator(
                 self._window_devices = {
                     device_id: dict(device) for device_id, device in devices.items()
                 }
-                updated_devices = (
-                    self.data or devices
-                    if self._is_stale_snapshot(devices)
-                    else self._apply_pending_writes(devices)
-                )
                 await self._async_sync_windows()
-                return updated_devices
+
+                # Reconciliation can publish a status newer than the list.
+                snapshot = {
+                    device_id: self.data[device_id]
+                    if self._is_stale_device(device_id, device)
+                    else device
+                    for device_id, device in devices.items()
+                }
+                return self._apply_pending_writes(snapshot)
         finally:
             self._refresh_in_progress = False
 
@@ -748,22 +751,21 @@ class DanfossAllyDataUpdateCoordinator(
             device_id,
         )
 
+        runtime_state = self._external_temp_states.get(device_id)
         try:
-            await self._async_run_write(
-                device_id,
+            await self._async_execute_write(
                 self.client.send_command(device_id, [("ext_measured_rs", temp_value)]),
-                optimistic_updates=None,
-                error_message=f"Failed to send external temperature to {device_id}",
+                f"Failed to send external temperature to {device_id}",
             )
-
-            # Update tracking after successful send
-            current_state = self._external_temp_states.get(device_id)
-            if current_state:
-                current_state.last_sent_value = temp_celsius
-                current_state.last_sent_at = time.monotonic()
-
         except HomeAssistantError as err:
             _LOGGER.warning("Failed to send external temperature: %s", err)
+            return
+
+        if runtime_state and self._external_temp_states.get(device_id) is runtime_state:
+            runtime_state.last_sent_value = temp_celsius
+            runtime_state.last_sent_at = time.monotonic()
+
+        await self._async_refresh_written_device(device_id)
 
     async def async_unload_external_temp_listeners(self) -> None:
         """Public method to unload listeners."""
@@ -881,8 +883,11 @@ class DanfossAllyDataUpdateCoordinator(
     async def async_set_window_detection(self, device_id: str, enabled: bool) -> None:
         """Update window detection without racing a native window input write."""
         async with self._window_lock:
-            await self.async_send_commands(device_id, [("window_toggle", enabled)])
-            self._async_apply_optimistic_updates(device_id, {"window_toggle": enabled})
+            await self.async_send_commands(
+                device_id,
+                [("window_toggle", enabled)],
+                optimistic_updates={"window_toggle": enabled},
+            )
             if device := self._window_devices.get(device_id):
                 device["window_toggle"] = enabled
 
@@ -1034,9 +1039,20 @@ class DanfossAllyDataUpdateCoordinator(
         error_message: str,
     ) -> None:
         """Execute a write request, apply optimistic state and refresh."""
-        if optimistic_updates:
-            self._async_apply_optimistic_updates(device_id, optimistic_updates)
+        await self._async_execute_write(request, error_message)
 
+        if optimistic_updates:
+            self._register_pending_write(device_id, optimistic_updates)
+            if self.data is not None:
+                device = {**self.data.get(device_id, {}), **optimistic_updates}
+                self._publish_device(device_id, device)
+
+        await self._async_refresh_written_device(device_id)
+
+    async def _async_execute_write(
+        self, request: Awaitable[bool], error_message: str
+    ) -> None:
+        """Submit a command and report a rejected or failed write."""
         try:
             result = await request
         except exceptions.UnauthorizedError as err:
@@ -1054,22 +1070,39 @@ class DanfossAllyDataUpdateCoordinator(
         if result is False:
             raise HomeAssistantError(error_message)
 
-        # Writes rely on optimistic state until the next scheduled poll.
-
-    def _async_apply_optimistic_updates(
-        self,
-        device_id: str,
-        updates: dict[str, Any],
-    ) -> None:
-        """Update cached data immediately after a successful local write."""
-        self._register_pending_write(device_id, updates)
-
-        if self.data is None:
+    async def _async_refresh_written_device(self, device_id: str) -> None:
+        """Read back an accepted write without changing its outcome."""
+        try:
+            async with self._device_read_lock:
+                status = await self.client.refresh_device_status(device_id)
+        except exceptions.UnauthorizedError:
+            # The command succeeded. Let the caller persist any restore settings.
+            if self.config_entry is not None:
+                self.config_entry.async_start_reauth(self.hass)
+            return
+        except (
+            TimeoutError,
+            ConnectionError,
+            exceptions.APIError,
+            exceptions.UnexpectedError,
+        ) as err:
+            _LOGGER.warning(
+                "Command accepted but status refresh failed: %s",
+                _describe_api_error(err),
+            )
             return
 
-        new_data = {**self.data}
-        new_data[device_id] = {**self.data.get(device_id, {}), **updates}
-        self.async_set_updated_data(new_data)
+        if status is None or self._is_stale_device(device_id, status):
+            return
+
+        updated = self._apply_pending_writes({device_id: status})
+        self._publish_device(device_id, updated[device_id])
+
+    def _publish_device(self, device_id: str, device: dict[str, Any]) -> None:
+        """Notify listeners without resetting the device list polling timer."""
+        if self.data is not None and device_id in self.data:
+            self.data = {**self.data, device_id: device}
+            self.async_update_listeners()
 
     def _register_pending_write(self, device_id: str, updates: dict[str, Any]) -> None:
         """Record optimistic updates until the polled state reflects them."""
@@ -1182,35 +1215,8 @@ class DanfossAllyDataUpdateCoordinator(
 
         return None
 
-    def _is_stale_snapshot(self, devices: dict[str, dict[str, Any]]) -> bool:
-        """Return whether a polled snapshot should be ignored entirely."""
-        if not self.data:
-            return False
-
-        incoming_response_time = self._get_snapshot_response_time(devices)
-        current_response_time = self._get_snapshot_response_time(self.data)
-
-        if incoming_response_time is None or current_response_time is None:
-            return False
-
-        return incoming_response_time <= current_response_time
-
-    def _get_snapshot_response_time(
-        self,
-        devices: dict[str, dict[str, Any]],
-    ) -> int | None:
-        """Return the newest response timestamp found in one snapshot."""
-        response_times = [
-            response_time
-            for device in devices.values()
-            if (
-                response_time := self._coerce_response_time(
-                    device.get("last_response_time")
-                )
-            )
-            is not None
-        ]
-        if not response_times:
-            return None
-
-        return max(response_times)
+    def _is_stale_device(self, device_id: str, device: dict[str, Any]) -> bool:
+        """Ignore responses no newer than the cached state for this device."""
+        current = self._get_device_response_time(device_id)
+        incoming = self._coerce_response_time(device.get("last_response_time"))
+        return current is not None and incoming is not None and incoming <= current
