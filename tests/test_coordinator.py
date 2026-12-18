@@ -188,6 +188,7 @@ async def test_update_data_uses_bulk_fetch_for_first_refresh() -> None:
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
     coordinator._window_lock = Lock()
     coordinator._window_devices = {}
+    coordinator._window_requested_states = {}
     coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.return_value = {
@@ -210,6 +211,7 @@ async def test_update_data_uses_per_device_refresh_after_initial_load() -> None:
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
     coordinator._window_lock = Lock()
     coordinator._window_devices = {}
+    coordinator._window_requested_states = {}
     coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.return_value = {}
@@ -247,6 +249,7 @@ async def test_update_data_sets_retry_after_by_error_type(
     coordinator = object.__new__(DanfossAllyDataUpdateCoordinator)
     coordinator._window_lock = Lock()
     coordinator._window_devices = {}
+    coordinator._window_requested_states = {}
     coordinator._window_sync_active = False
     coordinator.client = AsyncMock()
     coordinator.client.get_devices.side_effect = side_effect
@@ -443,6 +446,7 @@ def window_coordinator() -> DanfossAllyDataUpdateCoordinator:
         }
     }
     coordinator._window_devices = {"device-1": coordinator.data["device-1"].copy()}
+    coordinator._window_requested_states = {}
     coordinator._window_lock = Lock()
     coordinator._window_sync_active = True
     coordinator._window_sensor_unsub = None
@@ -606,6 +610,40 @@ async def test_removing_window_sensor_persists_close_until_reported_closed(
     client.send_command.assert_awaited_with(
         "device-1", [("window_state_info", "close")]
     )
+
+
+@pytest.mark.asyncio
+async def test_removing_window_sensor_after_close_write_waits_for_poll(
+    window_coordinator,
+):
+    """Keep cleanup pending when a close command was accepted but not applied."""
+    client = window_coordinator.client
+    status = window_coordinator.data["device-1"].copy()
+    status["window_state_info"] = "open"
+    client.refresh_devices.return_value = {"device-1": status}
+    await window_coordinator._async_update_data()
+
+    window_coordinator.hass.states._states["binary_sensor.window"] = State(
+        "binary_sensor.window", "off"
+    )
+    await window_coordinator._async_handle_window_sensor_change(window_event())
+    await window_coordinator.async_set_window_sensor_entity("device-1", None)
+    assert window_coordinator._window_pending_close == {"device-1"}
+    client.send_command.assert_awaited_once_with(
+        "device-1", [("window_state_info", "close")]
+    )
+
+    await window_coordinator._async_update_data()
+    assert window_coordinator._window_pending_close == {"device-1"}
+    assert client.send_command.await_count == 2
+    client.send_command.assert_awaited_with(
+        "device-1", [("window_state_info", "close")]
+    )
+
+    status["window_state_info"] = "close"
+    await window_coordinator._async_update_data()
+    assert not window_coordinator._window_pending_close
+    assert client.send_command.await_count == 2
 
 
 @pytest.mark.asyncio
