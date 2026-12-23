@@ -469,6 +469,11 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
             return "manual_mode_fast"
         if mode == "holiday":
             return "holiday_setting"
+        if not for_writing and "temp_set" in self.device:
+            # Modes without a dedicated setpoint field, such as vacation at
+            # home (holiday_sat), report the active setpoint in temp_set.
+            # manual_mode_fast only holds the last manual value there.
+            return "temp_set"
         return "manual_mode_fast"
 
     def _get_setpoint_for_mode(self, mode: str | None) -> float | None:

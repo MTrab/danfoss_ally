@@ -209,6 +209,32 @@ def test_vacation_at_home_reports_auto_without_a_preset(model: str) -> None:
     assert entity.preset_mode is None
 
 
+def test_vacation_at_home_target_uses_active_setpoint() -> None:
+    """Vacation at home reports temp_set, not the last manual setpoint."""
+    coordinator = FakeCoordinator(
+        {
+            "device-1": make_device(
+                mode="holiday_sat",
+                temp_set=20.0,
+                manual_mode_fast=17.0,
+            )
+        }
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+
+    assert entity.target_temperature == 20.0
+
+
+def test_unmapped_mode_without_temp_set_keeps_manual_setpoint() -> None:
+    """Without temp_set, unmapped modes keep the manual_mode_fast fallback."""
+    coordinator = FakeCoordinator(
+        {"device-1": make_device(mode="holiday_sat", manual_mode_fast=17.0)}
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+
+    assert entity.target_temperature == 17.0
+
+
 def test_current_temperature_prefers_external_sensor_when_radiator_is_covered() -> None:
     """Covered radiators should expose the external sensor temperature as current."""
     coordinator = FakeCoordinator(
