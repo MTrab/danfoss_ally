@@ -225,10 +225,38 @@ def test_vacation_at_home_target_uses_active_setpoint() -> None:
     assert entity.target_temperature == 20.0
 
 
-def test_unmapped_mode_without_temp_set_keeps_manual_setpoint() -> None:
-    """Without temp_set, unmapped modes keep the manual_mode_fast fallback."""
+def test_vacation_at_home_without_temp_set_keeps_manual_setpoint() -> None:
+    """Without temp_set, vacation at home keeps the manual_mode_fast fallback."""
     coordinator = FakeCoordinator(
         {"device-1": make_device(mode="holiday_sat", manual_mode_fast=17.0)}
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+
+    assert entity.target_temperature == 17.0
+
+
+def test_vacation_at_home_manual_setpoint_change_reports_manual_setpoint() -> None:
+    """A manual setpoint change in vacation at home still wins over temp_set."""
+    coordinator = FakeCoordinator(
+        {
+            "device-1": make_device(
+                mode="holiday_sat",
+                temp_set=20.0,
+                manual_mode_fast=17.0,
+                SetpointChangeSource="Manual",
+            )
+        }
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+
+    assert entity.target_temperature == 17.0
+
+
+@pytest.mark.parametrize("mode", [None, "some_future_mode"])
+def test_unknown_or_missing_mode_keeps_manual_setpoint(mode: str | None) -> None:
+    """Only vacation at home reads temp_set; other unmapped modes are unchanged."""
+    coordinator = FakeCoordinator(
+        {"device-1": make_device(mode=mode, temp_set=20.0, manual_mode_fast=17.0)}
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
