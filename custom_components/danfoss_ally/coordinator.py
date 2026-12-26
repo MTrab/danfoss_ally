@@ -204,6 +204,7 @@ class DanfossAllyDataUpdateCoordinator(
         self._window_startup_unsub: Callable[[], None] | None = None
         self._window_sync_active = False
         self._window_devices: dict[str, dict[str, Any]] = {}
+        self._window_requested_states: dict[str, str] = {}
         self._window_restore_store = Store[dict[str, dict[str, str | float | None]]](
             hass,
             WINDOW_RESTORE_STORE_VERSION,
@@ -238,6 +239,7 @@ class DanfossAllyDataUpdateCoordinator(
         self._refresh_in_progress = True
         try:
             async with self._window_lock:
+                self._window_requested_states.clear()
                 try:
                     # Both list and status reads mutate the client's device cache.
                     async with self._device_read_lock:
@@ -260,7 +262,7 @@ class DanfossAllyDataUpdateCoordinator(
                 self._window_devices = {
                     device_id: dict(device) for device_id, device in devices.items()
                 }
-                await self._async_sync_windows()
+                await self._async_sync_windows(from_poll=True)
 
                 # Reconciliation can publish a status newer than the list.
                 snapshot = {
@@ -824,7 +826,9 @@ class DanfossAllyDataUpdateCoordinator(
                 self._window_startup_unsub()
                 self._window_startup_unsub = None
 
-    async def _async_sync_windows(self, only_device: str | None = None) -> None:
+    async def _async_sync_windows(
+        self, only_device: str | None = None, *, from_poll: bool = False
+    ) -> None:
         """Reconcile the selected HA sensors with the thermostat external inputs."""
         if not self._window_sync_active or self.hass.state != CoreState.running:
             return
@@ -853,9 +857,11 @@ class DanfossAllyDataUpdateCoordinator(
                     continue
 
                 reported = device.get("window_state_info")
+                current = self._window_requested_states.get(device_id, reported)
                 if device_id in pending_close:
-                    if reported != "close":
+                    if current != "close":
                         await self._async_write_window_state(device_id, "close")
+                    if not from_poll or reported != "close":
                         continue
 
                     pending_close.remove(device_id)
@@ -873,7 +879,7 @@ class DanfossAllyDataUpdateCoordinator(
                     if state is None or reported not in ("open", "close"):
                         continue
                     desired = "open" if state else "close"
-                    if desired != reported:
+                    if desired != current:
                         await self._async_write_window_state(device_id, desired)
             except HomeAssistantError:
                 _LOGGER.warning(
@@ -905,8 +911,7 @@ class DanfossAllyDataUpdateCoordinator(
     async def _async_write_window_state(self, device_id: str, value: str) -> None:
         """Write native window state and remember it until the next status poll."""
         await self.async_send_commands(device_id, [("window_state_info", value)])
-        if device := self._window_devices.get(device_id):
-            device["window_state_info"] = value
+        self._window_requested_states[device_id] = value
 
     async def _async_restore_window_paused_device(
         self, device_id: str, device: dict[str, Any]
