@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import PRESET_HOME, HVACAction, HVACMode
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import EntityPlatform
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
 from custom_components.danfoss_ally.binary_sensor import (
     BINARY_SENSORS,
@@ -215,7 +223,7 @@ def test_vacation_at_home_target_uses_active_setpoint() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 20.0
+    assert entity.native_target_temperature == 20.0
 
 
 def test_vacation_at_home_without_temp_set_keeps_manual_setpoint() -> None:
@@ -225,7 +233,7 @@ def test_vacation_at_home_without_temp_set_keeps_manual_setpoint() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 def test_vacation_at_home_manual_setpoint_change_reports_manual_setpoint() -> None:
@@ -242,7 +250,7 @@ def test_vacation_at_home_manual_setpoint_change_reports_manual_setpoint() -> No
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 @pytest.mark.parametrize("mode", [None, "some_future_mode"])
@@ -253,7 +261,7 @@ def test_unknown_or_missing_mode_keeps_manual_setpoint(mode: str | None) -> None
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 def test_current_temperature_prefers_external_sensor_when_radiator_is_covered() -> None:
@@ -269,7 +277,7 @@ def test_current_temperature_prefers_external_sensor_when_radiator_is_covered() 
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 19.5
+    assert entity.native_current_temperature == 19.5
 
 
 def test_current_temperature_prefers_external_sensor_when_available() -> None:
@@ -285,7 +293,7 @@ def test_current_temperature_prefers_external_sensor_when_available() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 18.5
+    assert entity.native_current_temperature == 18.5
 
 
 def test_current_temperature_prefers_ext_measured_rs_when_available() -> None:
@@ -301,7 +309,7 @@ def test_current_temperature_prefers_ext_measured_rs_when_available() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 25.0
+    assert entity.native_current_temperature == 25.0
 
 
 @requires_invalid_marker_fix
@@ -319,7 +327,7 @@ def test_current_temperature_ignores_invalid_external_sensor_marker() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 20.9
+    assert entity.native_current_temperature == 20.9
 
 
 def test_current_temperature_ignores_disabled_external_sensor_value() -> None:
@@ -335,7 +343,7 @@ def test_current_temperature_ignores_disabled_external_sensor_value() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 19.5
+    assert entity.native_current_temperature == 19.5
 
 
 @pytest.mark.asyncio
@@ -526,6 +534,70 @@ def test_hvac_action_falls_back_to_output_status_without_work_state() -> None:
     entity = DanfossAllyClimate(coordinator, "device-1")
 
     assert entity.hvac_action.value == "idle"
+
+
+def test_climate_temperature_api_compatibility() -> None:
+    device = make_device()
+    device.pop("temperature")
+    entity = DanfossAllyClimate(FakeCoordinator({"device-1": device}), "device-1")
+
+    assert entity.native_current_temperature == entity.native_target_temperature == 21.0
+
+    if hasattr(ClimateEntity, "native_temperature_unit"):
+        assert entity.native_temperature_unit == UnitOfTemperature.CELSIUS
+        assert not {
+            "_attr_temperature_unit",
+            "current_temperature",
+            "target_temperature",
+        }.intersection(vars(DanfossAllyClimate))
+    else:
+        assert entity.temperature_unit == UnitOfTemperature.CELSIUS
+        assert entity.current_temperature == 21.0
+        assert entity.target_temperature == 21.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("units", "current", "target"),
+    [(METRIC_SYSTEM, 20.0, 25.0), (US_CUSTOMARY_SYSTEM, 68.0, 77.0)],
+)
+async def test_published_climate_temperatures(tmp_path, units, current, target) -> None:
+    """Home Assistant should publish temperatures in its configured unit."""
+    hass = HomeAssistant(str(tmp_path))
+    hass.config.units = units
+    logger = logging.getLogger(__name__)
+    coordinator = DataUpdateCoordinator(hass, logger, config_entry=None, name="ally")
+    coordinator.async_set_updated_data(
+        {"device-1": make_device(temperature=20.0, manual_mode_fast=25.0)}
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+    platform = EntityPlatform(
+        hass=hass,
+        logger=logger,
+        domain="climate",
+        platform_name="danfoss_ally",
+        platform=None,
+        scan_interval=timedelta(minutes=8),
+        entity_namespace=None,
+    )
+    try:
+        entity.entity_id = "climate.living_room"
+        entity.add_to_platform_start(hass, platform, None)
+        await entity.add_to_platform_finish()
+        state = hass.states.get(entity.entity_id)
+        assert state is not None
+        assert state.attributes["current_temperature"] == current
+        assert state.attributes["temperature"] == target
+
+        coordinator.data["device-1"].pop("temperature")
+        coordinator.async_set_updated_data(coordinator.data)
+        state = hass.states.get(entity.entity_id)
+        assert state is not None
+        assert state.attributes["current_temperature"] == target
+        assert state.attributes["temperature"] == target
+    finally:
+        await entity.async_remove()
+        await hass.async_stop()
 
 
 @pytest.mark.parametrize(

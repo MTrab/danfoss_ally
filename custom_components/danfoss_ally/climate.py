@@ -82,7 +82,7 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
 
     _attr_has_entity_name = True
     _attr_translation_key = "thermostat"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.5
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
@@ -116,7 +116,7 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
         ]
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current room temperature."""
         external_sensor_temperature = self.device_value(
             "ext_measured_rs",
@@ -125,12 +125,17 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
         if external_sensor_temperature not in (None, -80, -80.0):
             return external_sensor_temperature
 
-        return self.device_value("temperature", default=self.target_temperature)
+        return self.device_value("temperature", default=self.native_target_temperature)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the active target temperature."""
         return self._get_setpoint_for_mode(self.device_value("mode"))
+
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_temperature_unit = _attr_native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def min_temp(self) -> float:
