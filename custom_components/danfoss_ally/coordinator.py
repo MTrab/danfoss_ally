@@ -164,7 +164,7 @@ class ExternalTempState:
     entity_id: str | None = None
     last_sent_value: float | None = None  # in Celsius
     last_sent_at: float = 0  # monotonic timestamp
-    unsub_state_listener: Any | None = None
+    unsub_state_listener: Callable[[], None] | None = None
     unsub_refresh_timer: Callable[[], None] | None = None
 
     lock: Lock = field(default_factory=Lock)
@@ -641,7 +641,7 @@ class DanfossAllyDataUpdateCoordinator(
 
                 @callback
                 def handle_state_change(
-                    event: Event[Any],
+                    _event: Event[Any],
                     device_id: str = device_id,
                     state: ExternalTempState = state,
                     entity_id: str = entity_id,
@@ -836,7 +836,6 @@ class DanfossAllyDataUpdateCoordinator(
             if (
                 candidate is None
                 or not math.isfinite(candidate * 100)
-                or candidate == -80.0
                 or round(candidate * 100) == -8000
             ):
                 # Invalid input cannot supersede a valid deferred service request.
@@ -891,24 +890,21 @@ class DanfossAllyDataUpdateCoordinator(
                     )
                     raise
                 state.retry_at = 0
-                state.pending_value = None
-                state.pending_service = False
-                # A status read may have changed the cached mode.
-                if covered != self._external_temp_covered(device_id):
-                    self._schedule_external_temperature(
-                        device_id, state, self._external_temp_now()
-                    )
-                    return
-                earliest = state.last_sent_at + minimum
-                deadline = state.last_sent_at + keepalive
-                changed = False
+                # The status read may have changed the cached mode.
+                due_at = (
+                    state.last_sent_at + keepalive
+                    if covered == self._external_temp_covered(device_id)
+                    else self._external_temp_now()
+                )
+                self._schedule_external_temperature(device_id, state, due_at)
+                return
 
             if not changed:
                 state.pending_value = None
                 state.pending_service = False
-            due_at = min(deadline, earliest) if changed else deadline
+            due_at = earliest if changed else deadline
             self._schedule_external_temperature(
-                device_id, state, max(due_at, earliest, state.retry_at)
+                device_id, state, max(due_at, state.retry_at)
             )
 
     async def _async_send_external_temperature(
