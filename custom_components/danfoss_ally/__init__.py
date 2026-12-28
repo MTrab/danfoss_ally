@@ -13,11 +13,13 @@ from pydanfossally import DanfossAlly, exceptions
 
 from .const import (
     API_TIMEOUT,
+    AUTH_FAILED_MESSAGE,
     CONF_KEY,
     CONF_SECRET,
     DOMAIN,
     HOT_REFRESH_TIMEOUT,
     PLATFORMS,
+    RATE_LIMIT_ERROR_MESSAGE,
     REFRESH_DEVICE_CONCURRENCY,
     REFRESH_DEVICE_MIN_INTERVAL,
     USER_AGENT_PREFIX,
@@ -29,9 +31,6 @@ from .coordinator import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-AUTH_FAILED_MESSAGE = (
-    "Authentication failed. Check your Consumer Key and Consumer Secret."
-)
 
 CONFIG_SCHEMA = vol.Schema(
     {
@@ -94,9 +93,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DanfossConfigEntry) -> b
         raise ConfigEntryNotReady("Danfoss Ally API denied access (HTTP 403).") from err
     except exceptions.RateLimitError as err:
         await client.aclose()
-        raise ConfigEntryNotReady(
-            "Danfoss Ally API rate limit reached (HTTP 429)."
-        ) from err
+        raise ConfigEntryNotReady(RATE_LIMIT_ERROR_MESSAGE) from err
     except exceptions.InternalServerError as err:
         await client.aclose()
         raise ConfigEntryNotReady("Danfoss Ally API server error (HTTP 5xx).") from err
