@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import PRESET_HOME, HVACMode
 from homeassistant.const import UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import EntityPlatform
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
 from custom_components.danfoss_ally.climate import DanfossAllyClimate
 from custom_components.danfoss_ally.const import PRESET_HOLIDAY, PRESET_PAUSE
@@ -544,3 +550,47 @@ def test_climate_temperature_api_compatibility() -> None:
         assert entity.temperature_unit == UnitOfTemperature.CELSIUS
         assert entity.current_temperature == 21.0
         assert entity.target_temperature == 21.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("units", "current", "target"),
+    [(METRIC_SYSTEM, 20.0, 25.0), (US_CUSTOMARY_SYSTEM, 68.0, 77.0)],
+)
+async def test_published_climate_temperatures(tmp_path, units, current, target) -> None:
+    """Home Assistant should publish temperatures in its configured unit."""
+    hass = HomeAssistant(str(tmp_path))
+    hass.config.units = units
+    logger = logging.getLogger(__name__)
+    coordinator = DataUpdateCoordinator(hass, logger, config_entry=None, name="ally")
+    coordinator.async_set_updated_data(
+        {"device-1": make_device(temperature=20.0, manual_mode_fast=25.0)}
+    )
+    entity = DanfossAllyClimate(coordinator, "device-1")
+    platform = EntityPlatform(
+        hass=hass,
+        logger=logger,
+        domain="climate",
+        platform_name="danfoss_ally",
+        platform=None,
+        scan_interval=timedelta(minutes=8),
+        entity_namespace=None,
+    )
+    try:
+        entity.entity_id = "climate.living_room"
+        entity.add_to_platform_start(hass, platform, None)
+        await entity.add_to_platform_finish()
+        state = hass.states.get(entity.entity_id)
+        assert state is not None
+        assert state.attributes["current_temperature"] == current
+        assert state.attributes["temperature"] == target
+
+        coordinator.data["device-1"].pop("temperature")
+        coordinator.async_set_updated_data(coordinator.data)
+        state = hass.states.get(entity.entity_id)
+        assert state is not None
+        assert state.attributes["current_temperature"] == target
+        assert state.attributes["temperature"] == target
+    finally:
+        await entity.async_remove()
+        await hass.async_stop()
