@@ -972,6 +972,7 @@ class ExternalTemperatureClock:
         self.seconds = target
 
     def set_sensor(self, entity_id, value, *, attributes=None):
+        old_state = self.states.get(entity_id)
         state = None if value is None else State(entity_id, str(value), attributes)
         if state is None:
             self.states.pop(entity_id, None)
@@ -980,7 +981,14 @@ class ExternalTemperatureClock:
         for entity_ids, callback in list(self.listeners.values()):
             if entity_id in entity_ids:
                 callback(
-                    Event("state_changed", {"entity_id": entity_id, "new_state": state})
+                    Event(
+                        "state_changed",
+                        {
+                            "entity_id": entity_id,
+                            "old_state": old_state,
+                            "new_state": state,
+                        },
+                    )
                 )
 
     async def change(self, value, entity_id="sensor.a"):
@@ -1426,4 +1434,46 @@ async def test_external_temperature_mapping_added_after_service(external_clock):
     clock.assert_writes(2000)
     assert clock.due() == 25
     await clock.advance(25)
+    clock.assert_writes(2000, 2100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity_id", "sensor_state", "attributes"),
+    [
+        ("sensor.a", "20", {}),
+        ("climate.a", "heat", {"current_temperature": 20}),
+    ],
+)
+async def test_external_temperature_attribute_update_preserves_service(
+    external_clock, entity_id, sensor_state, attributes
+):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor(entity_id, sensor_state, attributes={**attributes, "battery": 100})
+    await clock.setup(covered=True, mappings={"a": entity_id})
+    await clock.advance(1)
+    await coordinator.async_set_external_temperature("a", 22)
+    clock.set_sensor(entity_id, sensor_state, attributes={**attributes, "battery": 99})
+    await clock.drain()
+    clock.assert_writes(2000)
+    assert clock.due() == 4
+    await clock.advance(4)
+    clock.assert_writes(2000, 2200)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_changed_climate_attribute_supersedes_service(
+    external_clock,
+):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("climate.a", "heat", attributes={"current_temperature": 20})
+    await clock.setup(covered=True, mappings={"a": "climate.a"})
+    await clock.advance(1)
+    await coordinator.async_set_external_temperature("a", 22)
+    clock.set_sensor("climate.a", "heat", attributes={"current_temperature": 21})
+    await clock.drain()
+    clock.assert_writes(2000)
+    await clock.advance(4)
     clock.assert_writes(2000, 2100)

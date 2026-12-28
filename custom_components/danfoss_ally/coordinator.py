@@ -20,7 +20,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import CoreState, Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_state_change_event,
@@ -641,21 +641,26 @@ class DanfossAllyDataUpdateCoordinator(
 
                 @callback
                 def handle_state_change(
-                    _event: Event[Any],
+                    event: Event[Any],
                     device_id: str = device_id,
                     state: ExternalTempState = state,
                     entity_id: str = entity_id,
                 ) -> None:
                     """Evaluate the latest reading from the active subscription."""
                     if (
-                        self._external_temp_states.get(device_id) is state
-                        and state.entity_id == entity_id
+                        self._external_temp_states.get(device_id) is not state
+                        or state.entity_id != entity_id
                     ):
-                        self.hass.async_create_task(
-                            self._async_handle_external_temp_change(
-                                device_id, entity_id, runtime_state=state
-                            )
+                        return
+                    if self._external_temp_sensor_value(
+                        event.data.get("old_state")
+                    ) == self._external_temp_sensor_value(event.data.get("new_state")):
+                        return
+                    self.hass.async_create_task(
+                        self._async_handle_external_temp_change(
+                            device_id, entity_id, runtime_state=state
                         )
+                    )
 
                 state.unsub_state_listener = async_track_state_change_event(
                     self.hass, [entity_id], handle_state_change
@@ -773,10 +778,13 @@ class DanfossAllyDataUpdateCoordinator(
             return (
                 state.pending_value if state.pending_service else state.last_sent_value
             )
-        sensor = self.hass.states.get(state.entity_id)
-        if sensor is None or sensor.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return self._external_temp_sensor_value(self.hass.states.get(state.entity_id))
+
+    def _external_temp_sensor_value(self, state: State | None) -> float | None:
+        """Read a temperature from an available sensor state."""
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return None
-        return self._extract_temperature_celsius(sensor)
+        return self._extract_temperature_celsius(state)
 
     async def _async_evaluate_external_temperature(
         self,
