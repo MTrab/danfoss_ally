@@ -20,6 +20,11 @@ type DanfossEntityFactory = Callable[
 ]
 
 
+def is_preheating(device: dict[str, object]) -> bool:
+    """Return whether enabled preheating is active."""
+    return bool(device.get("switch_state")) and bool(device.get("switch"))
+
+
 def async_setup_dynamic_platform_entities(
     entry: DanfossConfigEntry,
     async_add_entities: Callable[[list[Entity]], None],

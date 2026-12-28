@@ -5,8 +5,12 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from homeassistant.components.climate.const import PRESET_HOME, HVACMode
+from homeassistant.components.climate.const import PRESET_HOME, HVACAction, HVACMode
 
+from custom_components.danfoss_ally.binary_sensor import (
+    BINARY_SENSORS,
+    DanfossAllyBinarySensor,
+)
 from custom_components.danfoss_ally.climate import DanfossAllyClimate
 from custom_components.danfoss_ally.const import PRESET_HOLIDAY, PRESET_PAUSE
 
@@ -522,3 +526,30 @@ def test_hvac_action_falls_back_to_output_status_without_work_state() -> None:
     entity = DanfossAllyClimate(coordinator, "device-1")
 
     assert entity.hvac_action.value == "idle"
+
+
+@pytest.mark.parametrize(
+    ("enabled", "active", "work_state", "expected"),
+    [
+        (True, True, "NoHeat", HVACAction.PREHEATING),
+        (True, True, "heat_active", HVACAction.PREHEATING),
+        (True, False, "NoHeat", HVACAction.IDLE),
+        (False, True, "NoHeat", HVACAction.IDLE),
+        (None, True, "NoHeat", HVACAction.IDLE),
+        (True, None, "NoHeat", HVACAction.IDLE),
+        (True, False, "heat_active", HVACAction.HEATING),
+    ],
+)
+def test_hvac_action_matches_preheating_sensor(enabled, active, work_state, expected):
+    device = make_device(work_state=work_state)
+    if enabled is not None:
+        device["switch"] = enabled
+    if active is not None:
+        device["switch_state"] = active
+    coordinator = FakeCoordinator({"device-1": device})
+    climate = DanfossAllyClimate(coordinator, "device-1")
+    description = next(item for item in BINARY_SENSORS if item.key == "pre_heating")
+    preheating = DanfossAllyBinarySensor(coordinator, "device-1", description)
+
+    assert climate.hvac_action == expected
+    assert preheating.is_on == (expected == HVACAction.PREHEATING)
