@@ -24,7 +24,11 @@ from .const import (
     PRESET_PAUSE,
 )
 from .coordinator import DanfossConfigEntry
-from .entity import DanfossAllyEntity, async_setup_dynamic_platform_entities
+from .entity import (
+    DanfossAllyEntity,
+    async_setup_dynamic_platform_entities,
+    is_preheating,
+)
 
 PRESET_TO_MODE = {
     PRESET_HOME: "at_home",
@@ -176,6 +180,9 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
     @property
     def hvac_action(self) -> HVACAction | None:
         """Return the active HVAC action."""
+        if is_preheating(self.device):
+            return HVACAction.PREHEATING
+
         output_status = self.device_value("output_status")
         work_state = self.device_value("work_state")
         valve_opening = self.device_value("valve_opening", "valveOpening")

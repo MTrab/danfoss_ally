@@ -8,13 +8,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.components.climate import ClimateEntity
-from homeassistant.components.climate.const import PRESET_HOME, HVACMode
+from homeassistant.components.climate.const import PRESET_HOME, HVACAction, HVACMode
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import EntityPlatform
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 
+from custom_components.danfoss_ally.binary_sensor import (
+    BINARY_SENSORS,
+    DanfossAllyBinarySensor,
+)
 from custom_components.danfoss_ally.climate import DanfossAllyClimate
 from custom_components.danfoss_ally.const import PRESET_HOLIDAY, PRESET_PAUSE
 
@@ -594,3 +598,30 @@ async def test_published_climate_temperatures(tmp_path, units, current, target) 
     finally:
         await entity.async_remove()
         await hass.async_stop()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "active", "work_state", "expected"),
+    [
+        (True, True, "NoHeat", HVACAction.PREHEATING),
+        (True, True, "heat_active", HVACAction.PREHEATING),
+        (True, False, "NoHeat", HVACAction.IDLE),
+        (False, True, "NoHeat", HVACAction.IDLE),
+        (None, True, "NoHeat", HVACAction.IDLE),
+        (True, None, "NoHeat", HVACAction.IDLE),
+        (True, False, "heat_active", HVACAction.HEATING),
+    ],
+)
+def test_hvac_action_matches_preheating_sensor(enabled, active, work_state, expected):
+    device = make_device(work_state=work_state)
+    if enabled is not None:
+        device["switch"] = enabled
+    if active is not None:
+        device["switch_state"] = active
+    coordinator = FakeCoordinator({"device-1": device})
+    climate = DanfossAllyClimate(coordinator, "device-1")
+    description = next(item for item in BINARY_SENSORS if item.key == "pre_heating")
+    preheating = DanfossAllyBinarySensor(coordinator, "device-1", description)
+
+    assert climate.hvac_action == expected
+    assert preheating.is_on == (expected == HVACAction.PREHEATING)

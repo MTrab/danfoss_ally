@@ -14,7 +14,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 
 from .coordinator import DanfossConfigEntry
-from .entity import DanfossAllyEntity, async_setup_dynamic_platform_entities
+from .entity import (
+    DanfossAllyEntity,
+    async_setup_dynamic_platform_entities,
+    is_preheating,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,9 +73,7 @@ BINARY_SENSORS: tuple[DanfossAllyBinarySensorDescription, ...] = (
         translation_key="pre_heating",
         device_class=BinarySensorDeviceClass.HEAT,
         exists_fn=lambda device: "switch_state" in device,
-        value_fn=lambda device: (
-            bool(device["switch_state"]) and bool(device.get("switch", False))
-        ),
+        value_fn=is_preheating,
         unique_prefix="Pre-Heating",
     ),
     DanfossAllyBinarySensorDescription(
