@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from asyncio import Event as AsyncEvent, Lock, create_task, sleep
+from asyncio import Event as AsyncEvent, Lock, create_task, gather, sleep
 import logging
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
@@ -16,7 +16,12 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pydanfossally import DanfossAlly, exceptions
+from custom_components.danfoss_ally.climate import DanfossAllyClimate
 from custom_components.danfoss_ally.coordinator import (
+    EXTERNAL_TEMP_KEEPALIVE_COVERED,
+    EXTERNAL_TEMP_KEEPALIVE_UNCOVERED,
+    EXTERNAL_TEMP_MIN_INTERVAL_COVERED,
+    EXTERNAL_TEMP_MIN_INTERVAL_UNCOVERED,
     CONNECTION_RETRY_AFTER,
     RATE_LIMIT_ERROR_MESSAGE,
     DanfossAllyDataUpdateCoordinator,
@@ -31,6 +36,7 @@ from custom_components.danfoss_ally.coordinator import (
     _CoordinatorLoggerAdapter,
 )
 from custom_components.danfoss_ally.const import (
+    CONF_EXTERNAL_SENSORS,
     CONF_WINDOW_SENSORS,
     CONF_WINDOW_SENSORS_PENDING_CLOSE,
     DOMAIN,
@@ -886,3 +892,538 @@ async def test_manual_window_command_respects_detection_switch(
         ):
             await window_coordinator.async_set_window_state("device-1", True)
         window_coordinator.client.send_command.assert_not_awaited()
+
+
+class ExternalTemperatureClock:
+    """Drive one-shot callbacks with matching wall and monotonic clocks."""
+
+    def __init__(self, coordinator, monkeypatch):
+        self.coordinator = coordinator
+        self.seconds = 100.0
+        self.start = datetime(2026, 1, 1, tzinfo=UTC)
+        self.timers = {}
+        self.listeners = {}
+        self.states = {}
+        self.tasks = []
+        coordinator._external_temp_states = {}
+        coordinator.client.send_command.return_value = True
+        coordinator.client.refresh_device_status.return_value = None
+        coordinator.config_entry = SimpleNamespace(data={CONF_EXTERNAL_SENSORS: {}})
+        coordinator.hass = SimpleNamespace(
+            states=SimpleNamespace(get=self.states.get),
+            config_entries=SimpleNamespace(
+                async_update_entry=lambda entry, *, data: setattr(entry, "data", data)
+            ),
+            async_create_task=self.create_task,
+        )
+        monkeypatch.setattr(coordinator, "_external_temp_now", lambda: self.seconds)
+        monkeypatch.setattr(
+            "custom_components.danfoss_ally.coordinator.dt_util.utcnow", self.utcnow
+        )
+        monkeypatch.setattr(
+            "custom_components.danfoss_ally.coordinator.async_track_point_in_time",
+            self.track_timer,
+        )
+        monkeypatch.setattr(
+            "custom_components.danfoss_ally.coordinator.async_track_state_change_event",
+            self.track_sensor,
+        )
+
+    def utcnow(self):
+        return self.start + timedelta(seconds=self.seconds - 100)
+
+    def track_timer(self, hass, callback, when):
+        def unsubscribe():
+            del self.timers[unsubscribe]
+
+        self.timers[unsubscribe] = (when, callback)
+        return unsubscribe
+
+    def track_sensor(self, hass, entity_ids, callback):
+        def unsubscribe():
+            del self.listeners[unsubscribe]
+
+        self.listeners[unsubscribe] = (entity_ids, callback)
+        return unsubscribe
+
+    def create_task(self, coro):
+        task = create_task(coro)
+        self.tasks.append(task)
+        return task
+
+    async def drain(self):
+        while self.tasks:
+            tasks, self.tasks = self.tasks, []
+            await gather(*tasks)
+
+    async def advance(self, minutes):
+        target = self.seconds + minutes * 60
+        while self.timers:
+            unsubscribe, (when, callback) = min(
+                self.timers.items(), key=lambda item: item[1][0]
+            )
+            due = (when - self.start).total_seconds() + 100
+            if due > target:
+                break
+            self.seconds = max(self.seconds, due)
+            del self.timers[unsubscribe]
+            callback(self.utcnow())
+            await self.drain()
+        self.seconds = target
+
+    def set_sensor(self, entity_id, value, *, attributes=None):
+        state = None if value is None else State(entity_id, str(value), attributes)
+        if state is None:
+            self.states.pop(entity_id, None)
+        else:
+            self.states[entity_id] = state
+        for entity_ids, callback in list(self.listeners.values()):
+            if entity_id in entity_ids:
+                callback(
+                    Event("state_changed", {"entity_id": entity_id, "new_state": state})
+                )
+
+    async def change(self, value, entity_id="sensor.a"):
+        self.set_sensor(entity_id, value)
+        await self.drain()
+
+    async def setup(self, *, covered=False, mappings=None):
+        self.coordinator.data["a"]["radiator_covered"] = covered
+        self.coordinator.config_entry.data[CONF_EXTERNAL_SENSORS] = (
+            {"a": "sensor.a"} if mappings is None else mappings
+        )
+        await self.coordinator.async_setup_external_temp_listeners()
+        await self.drain()
+
+    async def mode(self, covered):
+        self.coordinator.data["a"]["radiator_covered"] = covered
+        with patch.object(DataUpdateCoordinator, "async_update_listeners"):
+            DanfossAllyDataUpdateCoordinator.async_update_listeners(self.coordinator)
+        await self.drain()
+
+    def due(self, device_id="a"):
+        state = self.coordinator._external_temp_states[device_id]
+        when, _ = self.timers[state.unsub_refresh_timer]
+        return (when - self.utcnow()).total_seconds() / 60
+
+    def assert_writes(self, *values, device_id="a"):
+        assert self.coordinator.client.send_command.await_args_list == [
+            call(device_id, [("ext_measured_rs", value)]) for value in values
+        ]
+        assert self.coordinator.client.refresh_device_status.await_args_list == [
+            call(device_id) for _ in values
+        ]
+
+
+@pytest.fixture
+def external_clock(coordinator, monkeypatch):
+    return ExternalTemperatureClock(coordinator, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("covered", "minimum", "keepalive"),
+    [
+        (
+            False,
+            EXTERNAL_TEMP_MIN_INTERVAL_UNCOVERED,
+            EXTERNAL_TEMP_KEEPALIVE_UNCOVERED,
+        ),
+        (True, EXTERNAL_TEMP_MIN_INTERVAL_COVERED, EXTERNAL_TEMP_KEEPALIVE_COVERED),
+    ],
+)
+async def test_external_temperature_initial_and_deferred_latest(
+    external_clock, covered, minimum, keepalive
+):
+    clock = external_clock
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=covered)
+    interval = minimum.total_seconds() / 60
+    assert interval == (5 if covered else 30)
+    clock.assert_writes(2000)
+    assert clock.due() == keepalive.total_seconds() / 60
+    await clock.advance(1)
+    await clock.change(21)
+    await clock.advance(interval - 2)
+    await clock.change(22)
+    clock.assert_writes(2000)
+    assert clock.due() == 1
+    await clock.advance(1)
+    clock.assert_writes(2000, 2200)
+    assert clock.due() == keepalive.total_seconds() / 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("covered", "minutes"), [(False, 165), (True, 25)])
+async def test_external_temperature_keepalive_rearms(external_clock, covered, minutes):
+    clock = external_clock
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=covered)
+    assert clock.due() == minutes < (30 if covered else 180)
+    await clock.advance(minutes - 1)
+    clock.assert_writes(2000)
+    await clock.advance(1)
+    clock.assert_writes(2000, 2000)
+    assert clock.due() == minutes
+    await clock.advance(minutes)
+    clock.assert_writes(2000, 2000, 2000)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_change_resets_keepalive(external_clock):
+    clock = external_clock
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True)
+    await clock.advance(20)
+    await clock.change(21)
+    assert clock.due() == 25
+    await clock.advance(5)
+    clock.assert_writes(2000, 2100)
+    await clock.advance(20)
+    clock.assert_writes(2000, 2100, 2100)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_mode_change_reschedules(external_clock):
+    clock = external_clock
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup()
+    await clock.advance(2)
+    await clock.change(21)
+    assert clock.due() == 28
+    await clock.mode(True)
+    assert clock.due() == 3
+    await clock.advance(1)
+    await clock.mode(False)
+    assert clock.due() == 27
+    await clock.mode(True)
+    assert clock.due() == 2
+    clock.assert_writes(2000)
+    await clock.advance(2)
+    clock.assert_writes(2000, 2100)
+    assert clock.due() == 25
+    await clock.advance(1)
+    await clock.mode(False)
+    assert clock.due() == 29
+    await clock.advance(29)
+    clock.assert_writes(2000, 2100, 2100)
+    assert clock.due() == 165
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid", [None, "unavailable", "unknown", "bad", "-80", "nan", "inf", "-79.999"]
+)
+async def test_external_temperature_invalid_sensor_recovers(external_clock, invalid):
+    clock = external_clock
+    clock.set_sensor("sensor.a", invalid)
+    await clock.setup(covered=True)
+    clock.assert_writes()
+    assert clock.due() > 0
+    await clock.advance(clock.due())
+    clock.assert_writes()
+    await clock.change(20)
+    clock.assert_writes(2000)
+    await clock.advance(1)
+    await clock.change(invalid)
+    clock.assert_writes(2000)
+    assert clock.due() > 0
+    await clock.change(21)
+    clock.assert_writes(2000)
+    await clock.advance(4)
+    clock.assert_writes(2000, 2100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapped", [True, False])
+async def test_external_temperature_service_shares_spacing(external_clock, mapped):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(mappings={"a": "sensor.a"} if mapped else {})
+    climate = DanfossAllyClimate(coordinator, "a")
+    if not mapped:
+        await climate.async_set_external_temperature(temperature=20)
+    clock.assert_writes(2000)
+    await clock.advance(1)
+    await climate.async_set_external_temperature(temperature=21)
+    await clock.advance(4)
+    clock.assert_writes(2000)
+    if mapped:
+        await clock.change(22)
+    else:
+        await climate.async_set_external_temperature(temperature=22)
+    await clock.advance(10)
+    await climate.async_set_external_temperature(temperature=23)
+    clock.assert_writes(2000)
+    assert coordinator.data["a"]["radiator_covered"] is False
+    await clock.advance(15)
+    clock.assert_writes(2000, 2300)
+    assert clock.due() == 165
+    await coordinator.async_unload_external_temp_listeners()
+    assert clock.timers == {}
+    assert clock.listeners == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_mapping", [False, True])
+async def test_external_temperature_disable_detaches_immediately(
+    external_clock, remove_mapping
+):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup()
+    await clock.advance(1)
+    await clock.change(21)
+    if remove_mapping:
+        await coordinator.async_set_external_sensor_entity("a", None)
+    else:
+        await coordinator.async_disable_external_temperature("a")
+    clock.assert_writes(2000, -8000)
+    assert not clock.timers
+    assert not clock.listeners
+    await clock.change(22)
+    await clock.advance(180)
+    clock.assert_writes(2000, -8000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [None, "", "unknown", "unavailable"])
+@pytest.mark.parametrize("mapped", [False, True])
+async def test_external_temperature_service_disable(external_clock, raw, mapped):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True, mappings={"a": "sensor.a"} if mapped else {})
+    climate = DanfossAllyClimate(coordinator, "a")
+    if not mapped:
+        await climate.async_set_external_temperature(temperature=20)
+    await clock.advance(1)
+    await climate.async_set_external_temperature(temperature=raw)
+    clock.assert_writes(2000, -8000)
+    await clock.advance(1)
+    if mapped:
+        await clock.change(22)
+    else:
+        await climate.async_set_external_temperature(temperature=22)
+    clock.assert_writes(2000, -8000)
+    await clock.advance(4)
+    clock.assert_writes(2000, -8000, 2200)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_reconfigure_preserves_history(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    clock.set_sensor("sensor.b", 21)
+    clock.set_sensor("sensor.new", 22)
+    await clock.setup(mappings={"a": "sensor.a", "b": "sensor.b"})
+    state_a = coordinator._external_temp_states["a"]
+    state_b = coordinator._external_temp_states["b"]
+    timer_b = state_b.unsub_refresh_timer
+    last_sent_b = state_b.last_sent_at
+    await clock.advance(5)
+    with patch.object(
+        coordinator,
+        "_async_handle_external_temp_change",
+        wraps=coordinator._async_handle_external_temp_change,
+    ) as handler:
+        await coordinator.async_set_external_sensor_entity("a", "sensor.new")
+        await clock.drain()
+        assert handler.await_count == 1
+    assert coordinator.client.send_command.await_count == 2
+    assert coordinator.client.refresh_device_status.await_count == 2
+    assert coordinator._external_temp_states["b"] is state_b
+    assert state_b.last_sent_at == last_sent_b
+    assert state_b.last_sent_value == 21
+    assert state_b.unsub_refresh_timer is timer_b
+    assert coordinator._external_temp_states["a"] is state_a
+    assert clock.due("a") == 25
+    await clock.advance(25)
+    assert coordinator.client.send_command.await_args_list[-1] == call(
+        "a", [("ext_measured_rs", 2200)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_concurrent_triggers(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    status_started = AsyncEvent()
+    release_status = AsyncEvent()
+
+    async def status(_device_id):
+        status_started.set()
+        await release_status.wait()
+        return None
+
+    coordinator.client.refresh_device_status.side_effect = status
+    coordinator.data["a"]["radiator_covered"] = True
+    coordinator.config_entry.data[CONF_EXTERNAL_SENSORS] = {"a": "sensor.a"}
+    await coordinator.async_setup_external_temp_listeners()
+    await status_started.wait()
+    clock.set_sensor("sensor.a", 21)
+    climate = DanfossAllyClimate(coordinator, "a")
+    service = create_task(climate.async_set_external_temperature(temperature=22))
+    await sleep(0)
+    clock.set_sensor("sensor.a", 23)
+    timer = create_task(
+        coordinator._async_handle_external_temp_change("a", "sensor.a", refresh=True)
+    )
+    await sleep(0)
+    clock.assert_writes(2000)
+    release_status.set()
+    await clock.drain()
+    await service
+    await timer
+    clock.assert_writes(2000)
+    await clock.advance(5)
+    clock.assert_writes(2000, 2300)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [False, exceptions.APIError("failed")])
+async def test_external_temperature_failure_retries_without_advancing(
+    external_clock, error
+):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True)
+    state = coordinator._external_temp_states["a"]
+    sent_at = state.last_sent_at
+    await clock.advance(5)
+    coordinator.client.send_command.side_effect = [error, True]
+    await clock.change(21)
+    assert state.last_sent_value == 20
+    assert state.last_sent_at == sent_at
+    assert coordinator.client.send_command.await_count == 2
+    assert coordinator.client.refresh_device_status.await_count == 1
+    retry = clock.due()
+    assert 0 < retry <= 3
+    await clock.change(22)
+    assert coordinator.client.send_command.await_count == 2
+    await clock.advance(retry)
+    assert state.last_sent_value == 22
+    assert state.last_sent_at > sent_at
+    assert coordinator.client.send_command.await_count == 3
+    assert coordinator.client.refresh_device_status.await_count == 2
+    assert clock.due() == 25
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_invalid_input_preserves_deferred_service(
+    external_clock,
+):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True)
+    await clock.advance(1)
+    await coordinator.async_set_external_temperature("a", 21)
+    await clock.change("unavailable")
+    await coordinator.async_set_external_temperature("a", float("nan"))
+    clock.assert_writes(2000)
+    assert clock.due() == 4
+    await clock.advance(4)
+    clock.assert_writes(2000, 2100)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_service_only_keepalive(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    await clock.setup(covered=True, mappings={})
+    await coordinator.async_set_external_temperature("a", 20)
+    assert clock.due() == 25
+    await clock.advance(25)
+    clock.assert_writes(2000, 2000)
+    await coordinator.async_set_external_temperature("a", None)
+    assert not clock.timers
+    await clock.advance(30)
+    clock.assert_writes(2000, 2000, -8000)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_initial_failure_retries(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    coordinator.client.send_command.side_effect = [False, True]
+    await clock.setup()
+    state = coordinator._external_temp_states["a"]
+    assert state.last_sent_at == 0
+    assert state.last_sent_value is None
+    coordinator.client.refresh_device_status.assert_not_called()
+    assert clock.due() == 3
+    await clock.advance(3)
+    assert state.last_sent_value == 20
+    coordinator.client.refresh_device_status.assert_awaited_once_with("a")
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_stale_timer_ignored(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True)
+    state = coordinator._external_temp_states["a"]
+    _, stale_callback = clock.timers[state.unsub_refresh_timer]
+    await clock.advance(5)
+    await clock.change(21)
+    stale_callback(clock.utcnow())
+    await clock.drain()
+    clock.assert_writes(2000, 2100)
+    assert clock.due() == 25
+    await coordinator.async_unload_external_temp_listeners()
+    stale_callback(clock.utcnow())
+    await clock.drain()
+    assert not clock.timers
+    clock.assert_writes(2000, 2100)
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_mode_change_without_pending_value(external_clock):
+    clock = external_clock
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup()
+    await clock.advance(20)
+    await clock.mode(True)
+    clock.assert_writes(2000, 2000)
+    assert clock.due() == 25
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_retry_respects_maximum_gap(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    clock.set_sensor("sensor.a", 20)
+    await clock.setup(covered=True)
+    coordinator.client.send_command.side_effect = [False, False, True]
+    await clock.advance(25)
+    assert clock.due() == 3
+    await clock.advance(3)
+    assert clock.due() == 2
+    await clock.advance(2)
+    assert coordinator.client.send_command.await_count == 4
+    assert coordinator.client.refresh_device_status.await_count == 2
+    assert clock.due() == 25
+
+
+@pytest.mark.asyncio
+async def test_external_temperature_mapping_added_after_service(external_clock):
+    clock = external_clock
+    coordinator = clock.coordinator
+    await clock.setup(mappings={})
+    await coordinator.async_set_external_temperature("a", 20)
+    await clock.advance(5)
+    clock.set_sensor("sensor.a", 21)
+    await coordinator.async_set_external_sensor_entity("a", "sensor.a")
+    await clock.drain()
+    clock.assert_writes(2000)
+    assert clock.due() == 25
+    await clock.advance(25)
+    clock.assert_writes(2000, 2100)
