@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-import logging
 from typing import Any
 
 import voluptuous as vol
@@ -27,11 +25,6 @@ from .const import (
 )
 from .coordinator import DanfossConfigEntry
 from .entity import DanfossAllyEntity, async_setup_dynamic_platform_entities
-
-_LOGGER = logging.getLogger(__name__)
-
-SERVICE_WRITE_LIMIT_ROOM_SENSOR = timedelta(minutes=5)
-SERVICE_WRITE_LIMIT_OFFSET_SENSOR = timedelta(minutes=30)
 
 PRESET_TO_MODE = {
     PRESET_HOME: "at_home",
@@ -95,7 +88,6 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
         """Initialize the climate entity."""
         super().__init__(coordinator, device_id)
         self._attr_unique_id = f"climate_{device_id}_ally"
-        self._last_external_temperature_write: datetime | None = None
 
     @property
     def name(self) -> None:
@@ -376,37 +368,8 @@ class DanfossAllyClimate(DanfossAllyEntity, ClimateEntity):
             else float(raw_temperature)
         )
 
-        temp_10 = -800 if temperature is None else int(round(temperature * 10, 0))
-        temp_100 = -8000 if temperature is None else int(round(temperature * 100, 0))
-        previous_ext_temp = int(
-            round(self.device_value("external_sensor_temperature", default=-80.0) * 10)
-        )
-
-        room_sensor_mode = bool(self.device_value("radiator_covered", default=True))
-        min_update_delta = (
-            SERVICE_WRITE_LIMIT_ROOM_SENSOR
-            if room_sensor_mode
-            else SERVICE_WRITE_LIMIT_OFFSET_SENSOR
-        )
-
-        now = datetime.now(UTC)
-        if (
-            self._last_external_temperature_write is not None
-            and now - self._last_external_temperature_write < min_update_delta
-            and previous_ext_temp == temp_10
-        ):
-            _LOGGER.debug("Skipping external temperature write for %s", self._device_id)
-            return
-
-        self._last_external_temperature_write = now
         await self.coordinator.async_set_external_temperature(
-            self._device_id,
-            temperature,
-            optimistic_updates={
-                "radiator_covered": True,
-                "ext_measured_rs": temp_100 / 100,
-                "external_sensor_temperature": temp_10 / 10,
-            },
+            self._device_id, temperature
         )
 
     @property

@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -20,11 +20,15 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import CoreState, Event, HomeAssistant, callback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
+from homeassistant.helpers.event import (
+    async_track_point_in_time,
+    async_track_state_change_event,
+)
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 from pydanfossally import DanfossAlly, exceptions
 
 from .const import (
@@ -47,7 +51,13 @@ RATE_LIMIT_ERROR_MESSAGE = "Danfoss Ally API rate limit reached (HTTP 429)."
 AUTH_FAILED_MESSAGE = (
     "Authentication failed. Check your Consumer Key and Consumer Secret."
 )
-EXTERNAL_TEMP_REFRESH_INTERVAL = timedelta(minutes=30)
+EXTERNAL_TEMP_MIN_INTERVAL_COVERED = timedelta(minutes=5)
+EXTERNAL_TEMP_MIN_INTERVAL_UNCOVERED = timedelta(minutes=30)
+EXTERNAL_TEMP_KEEPALIVE_COVERED = timedelta(minutes=25)
+EXTERNAL_TEMP_KEEPALIVE_UNCOVERED = timedelta(hours=2, minutes=45)
+EXTERNAL_TEMP_MAX_GAP_COVERED = timedelta(minutes=30)
+EXTERNAL_TEMP_MAX_GAP_UNCOVERED = timedelta(hours=3)
+EXTERNAL_TEMP_RETRY_INTERVAL = timedelta(minutes=3)
 WINDOW_RESTORE_STORE_KEY = f"{DOMAIN}_window_restore"
 WINDOW_RESTORE_STORE_VERSION = 1
 
@@ -151,18 +161,31 @@ class PendingWrite:
 class ExternalTempState:
     """Track external temperature state for a device."""
 
-    entity_id: str
-    last_sent_value: float | None  # in Celsius
-    last_sent_at: float  # timestamp
-    unsub_state_listener: Any | None = None
+    entity_id: str | None = None
+    last_sent_value: float | None = None  # in Celsius
+    last_sent_at: float = 0  # monotonic timestamp
+    unsub_state_listener: Callable[[], None] | None = None
     unsub_refresh_timer: Callable[[], None] | None = None
 
-    def cancel(self) -> None:
-        """Remove the state listener and periodic refresh."""
-        if self.unsub_state_listener:
-            self.unsub_state_listener()
+    lock: Lock = field(default_factory=Lock)
+    last_sent_covered: bool | None = None
+    pending_value: float | None = None
+    pending_service: bool = False
+    scheduled_covered: bool | None = None
+    retry_at: float = 0
+
+    def cancel_timer(self) -> None:
+        """Remove the scheduled evaluation."""
         if self.unsub_refresh_timer:
             self.unsub_refresh_timer()
+            self.unsub_refresh_timer = None
+
+    def cancel(self) -> None:
+        """Remove the state listener and scheduled evaluation."""
+        if self.unsub_state_listener:
+            self.unsub_state_listener()
+            self.unsub_state_listener = None
+        self.cancel_timer()
 
 
 @dataclass(slots=True)
@@ -352,15 +375,11 @@ class DanfossAllyDataUpdateCoordinator(
         self,
         device_id: str,
         temperature: float | None,
-        *,
-        optimistic_updates: dict[str, Any] | None = None,
     ) -> None:
-        """Write an external sensor temperature and refresh state."""
-        await self._async_run_write(
-            device_id,
-            self.client.set_external_temperature(device_id, temperature),
-            optimistic_updates=optimistic_updates,
-            error_message=f"Failed to set external temperature for {device_id}",
+        """Submit a service temperature through the shared scheduler."""
+        state = self._external_temp_states.setdefault(device_id, ExternalTempState())
+        await self._async_evaluate_external_temperature(
+            device_id, state, temperature=temperature, service=True
         )
 
     async def async_set_upper_temp(
@@ -552,7 +571,6 @@ class DanfossAllyDataUpdateCoordinator(
 
         if entity_id:
             await self.async_setup_external_temp_listeners()
-            await self._async_handle_external_temp_change(device_id, entity_id)
             return
 
         await self.async_disable_external_temperature(device_id)
@@ -587,185 +605,334 @@ class DanfossAllyDataUpdateCoordinator(
             await self._async_sync_windows(device_id)
 
     async def async_setup_external_temp_listeners(self) -> None:
-        """Set up change listeners and periodic refreshes for external sensors."""
-        from homeassistant.core import callback
-        from homeassistant.helpers.event import (
-            async_track_state_change_event,
-            async_track_time_interval,
-        )
-
-        # Clear any existing listeners
-        await self._async_unload_external_temp_listeners()
-
+        """Reconcile subscriptions without resetting per-device write history."""
         external_sensors = self.external_sensors_config
-        if not external_sensors:
-            return
-
-        _LOGGER.debug(
-            "Setting up external temperature listeners for devices: %s",
-            list(external_sensors.keys()),
-        )
+        for device_id, state in list(self._external_temp_states.items()):
+            if state.entity_id and not external_sensors.get(device_id):
+                async with state.lock:
+                    if self._external_temp_states.get(
+                        device_id
+                    ) is not state or self.external_sensors_config.get(device_id):
+                        continue
+                    state.cancel()
+                    state.entity_id = None
+                    state.pending_value = None
+                    state.pending_service = False
 
         for device_id, entity_id in external_sensors.items():
             if not entity_id:
                 continue
+            state = self._external_temp_states.setdefault(
+                device_id, ExternalTempState()
+            )
+            if state.entity_id == entity_id and state.unsub_state_listener:
+                continue
+            async with state.lock:
+                if (
+                    self._external_temp_states.get(device_id) is not state
+                    or self.external_sensors_config.get(device_id) != entity_id
+                    or (state.entity_id == entity_id and state.unsub_state_listener)
+                ):
+                    continue
+                state.cancel()
+                state.entity_id = entity_id
+                state.pending_value = None
+                state.pending_service = False
 
-            @callback
-            def handle_state_change(
-                event: Event[Any],
-                device_id: str = device_id,
-            ) -> None:
-                """Handle external temperature entity state change."""
-                new_state = event.data.get("new_state")
-                if new_state is None or new_state.state == "unavailable":
-                    return
+                @callback
+                def handle_state_change(
+                    event: Event[Any],
+                    device_id: str = device_id,
+                    state: ExternalTempState = state,
+                    entity_id: str = entity_id,
+                ) -> None:
+                    """Evaluate the latest reading from the active subscription."""
+                    if (
+                        self._external_temp_states.get(device_id) is not state
+                        or state.entity_id != entity_id
+                    ):
+                        return
+                    if self._external_temp_sensor_value(
+                        event.data.get("old_state")
+                    ) == self._external_temp_sensor_value(event.data.get("new_state")):
+                        return
+                    self.hass.async_create_task(
+                        self._async_handle_external_temp_change(
+                            device_id, entity_id, runtime_state=state
+                        )
+                    )
+
+                state.unsub_state_listener = async_track_state_change_event(
+                    self.hass, [entity_id], handle_state_change
+                )
                 self.hass.async_create_task(
                     self._async_handle_external_temp_change(
-                        device_id, event.data["entity_id"]
+                        device_id, entity_id, runtime_state=state
                     )
                 )
 
-            # Register state listener
-            unsub = async_track_state_change_event(
-                self.hass,
-                [entity_id],
-                handle_state_change,
-            )
-
-            # Store listener for cleanup
-            runtime_state = ExternalTempState(
-                entity_id=entity_id,
-                last_sent_value=None,
-                last_sent_at=0,
-                unsub_state_listener=unsub,
-            )
-            self._external_temp_states[device_id] = runtime_state
-
-            async def refresh_temperature(
-                _now: datetime,
-                device_id: str = device_id,
-                runtime_state: ExternalTempState = runtime_state,
-            ) -> None:
-                """Refresh the active sensor even if its reading has not changed."""
-                if self._external_temp_states.get(device_id) is runtime_state:
-                    await self._async_handle_external_temp_change(
-                        device_id, runtime_state.entity_id, refresh=True
-                    )
-
-            runtime_state.unsub_refresh_timer = async_track_time_interval(
-                self.hass, refresh_temperature, EXTERNAL_TEMP_REFRESH_INTERVAL
-            )
-            _LOGGER.debug(
-                "External temp listener subscribed for device %s to entity %s",
-                device_id,
-                entity_id,
-            )
-            self.hass.async_create_task(
-                self._async_handle_external_temp_change(device_id, entity_id)
-            )
-
     async def _async_unload_external_temp_listeners(self) -> None:
-        """Cancel all external temperature listeners and refreshes."""
-        for state in self._external_temp_states.values():
-            state.cancel()
+        """Cancel subscriptions and invalidate queued evaluations."""
+        states = list(self._external_temp_states.values())
         self._external_temp_states.clear()
+        for state in states:
+            state.cancel()
+        for state in states:
+            async with state.lock:
+                pass
 
     async def async_disable_external_temperature(self, device_id: str) -> None:
-        """Send -8000 to disable external temperature on the device and remove listener."""
-        _LOGGER.debug("Disabling external temperature for device %s", device_id)
-
-        # Remove the listener and refresh timer for this device only.
-        state = self._external_temp_states.pop(device_id, None)
-        if state:
-            state.cancel()
-
-        # Send -8000 to signal device to disable external temperature
+        """Remove the sensor subscription and immediately send the disable command."""
+        state = self._external_temp_states.setdefault(device_id, ExternalTempState())
         try:
-            await self._async_run_write(
-                device_id,
-                self.client.send_command(device_id, [("ext_measured_rs", -8000)]),
-                optimistic_updates=None,
-                error_message=f"Failed to disable external temperature for {device_id}",
+            await self._async_evaluate_external_temperature(
+                device_id, state, service=True, detach=True
             )
-            _LOGGER.debug("External temperature disabled on device %s", device_id)
         except HomeAssistantError as err:
             _LOGGER.warning("Failed to disable external temperature: %s", err)
+
+    def _external_temp_covered(self, device_id: str) -> bool:
+        """Read the mode from coordinator data, not an optional HA switch."""
+        return bool((self.data or {}).get(device_id, {}).get("radiator_covered", True))
+
+    @staticmethod
+    def _external_temp_now() -> float:
+        """Return monotonic time for external temperature scheduling."""
+        return time.monotonic()
+
+    @callback
+    def async_update_listeners(self) -> None:
+        """Recalculate external temperature deadlines when cached mode changes."""
+        super().async_update_listeners()
+        for device_id, state in self._external_temp_states.items():
+            covered = self._external_temp_covered(device_id)
+            if state.unsub_refresh_timer and state.scheduled_covered != covered:
+                state.scheduled_covered = covered
+                self.hass.async_create_task(
+                    self._async_handle_external_temp_change(
+                        device_id, state.entity_id, refresh=True, runtime_state=state
+                    )
+                )
+
+    def _schedule_external_temperature(
+        self, device_id: str, state: ExternalTempState, due_at: float
+    ) -> None:
+        """Replace the one-shot timer using a monotonic deadline."""
+        state.cancel_timer()
+        if self._external_temp_states.get(device_id) is not state:
+            return
+
+        @callback
+        def refresh_temperature(_now: datetime) -> None:
+            """Evaluate only the currently scheduled timer."""
+            if (
+                self._external_temp_states.get(device_id) is state
+                and state.unsub_refresh_timer is unsubscribe
+            ):
+                state.unsub_refresh_timer = None
+                self.hass.async_create_task(
+                    self._async_handle_external_temp_change(
+                        device_id, state.entity_id, refresh=True, runtime_state=state
+                    )
+                )
+
+        remaining = max(0, due_at - self._external_temp_now())
+        unsubscribe = async_track_point_in_time(
+            self.hass,
+            refresh_temperature,
+            dt_util.utcnow() + timedelta(seconds=remaining),
+        )
+        state.unsub_refresh_timer = unsubscribe
+        state.scheduled_covered = self._external_temp_covered(device_id)
 
     async def _async_handle_external_temp_change(
         self,
         device_id: str,
-        entity_id: str,
+        entity_id: str | None,
         *,
         refresh: bool = False,
+        runtime_state: ExternalTempState | None = None,
     ) -> None:
-        """Send a valid sensor reading on change or periodic refresh."""
+        """Evaluate a sensor event or scheduled refresh."""
+        state = self._external_temp_states.get(device_id)
+        if (
+            state is None
+            or state.entity_id != entity_id
+            or (runtime_state is not None and state is not runtime_state)
+        ):
+            return
         try:
-            current_state = self._external_temp_states.get(device_id)
-            if current_state is None or current_state.entity_id != entity_id:
-                return
-
-            # Get the new state value from Home Assistant
-            state = self.hass.states.get(entity_id)
-            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                _LOGGER.debug(
-                    "External temp entity %s is unavailable, not sending update",
-                    entity_id,
-                )
-                return
-
-            temp_celsius = self._extract_temperature_celsius(state)
-            if temp_celsius is None:
-                _LOGGER.warning(
-                    "External temp entity %s has invalid state value: %s",
-                    entity_id,
-                    state.state,
-                )
-                return
-
-            # Check if value has actually changed
-            if not refresh and current_state.last_sent_value == temp_celsius:
-                _LOGGER.debug(
-                    "External temp for device %s unchanged (%.1f°C), skipping send",
-                    device_id,
-                    temp_celsius,
-                )
-                return
-
-            # Send the temperature
-            await self._async_send_external_temperature(device_id, temp_celsius)
-
-        except Exception as err:  # pylint: disable=broad-except
-            _LOGGER.exception("Error handling external temp change: %s", err)
-
-    async def _async_send_external_temperature(
-        self,
-        device_id: str,
-        temp_celsius: float,
-    ) -> None:
-        """Send external temperature to device via API."""
-        # Convert to 0.01°C units (21.0°C → 2100)
-        temp_value = int(round(temp_celsius * 100))
-
-        _LOGGER.debug(
-            "Sending external temperature %.1f°C (value: %d) to device %s",
-            temp_celsius,
-            temp_value,
-            device_id,
-        )
-
-        runtime_state = self._external_temp_states.get(device_id)
-        try:
-            await self._async_execute_write(
-                self.client.send_command(device_id, [("ext_measured_rs", temp_value)]),
-                f"Failed to send external temperature to {device_id}",
+            await self._async_evaluate_external_temperature(
+                device_id, state, entity_id=entity_id, refresh=refresh
             )
         except HomeAssistantError as err:
             _LOGGER.warning("Failed to send external temperature: %s", err)
-            return
 
+    def _external_temp_candidate(
+        self, state: ExternalTempState, *, refresh: bool
+    ) -> float | None:
+        """Read the latest sensor value or an outstanding service request."""
+        if refresh and state.pending_service:
+            return state.pending_value
+        if state.entity_id is None:
+            return (
+                state.pending_value if state.pending_service else state.last_sent_value
+            )
+        return self._external_temp_sensor_value(self.hass.states.get(state.entity_id))
+
+    def _external_temp_sensor_value(self, state: State | None) -> float | None:
+        """Read a temperature from an available sensor state."""
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return self._extract_temperature_celsius(state)
+
+    async def _async_evaluate_external_temperature(
+        self,
+        device_id: str,
+        state: ExternalTempState,
+        *,
+        entity_id: str | None = None,
+        temperature: float | None = None,
+        service: bool = False,
+        refresh: bool = False,
+        detach: bool = False,
+    ) -> None:
+        """Serialize decisions and write only when the device is due."""
+        async with state.lock:
+            if self._external_temp_states.get(device_id) is not state:
+                return
+            if not service and state.entity_id != entity_id:
+                return
+
+            covered = self._external_temp_covered(device_id)
+            minimum = (
+                EXTERNAL_TEMP_MIN_INTERVAL_COVERED
+                if covered
+                else EXTERNAL_TEMP_MIN_INTERVAL_UNCOVERED
+            ).total_seconds()
+            keepalive = (
+                EXTERNAL_TEMP_KEEPALIVE_COVERED
+                if covered
+                else EXTERNAL_TEMP_KEEPALIVE_UNCOVERED
+            ).total_seconds()
+            now = self._external_temp_now()
+            retry_interval = EXTERNAL_TEMP_RETRY_INTERVAL.total_seconds()
+
+            if service and temperature is None:
+                if detach:
+                    state.cancel()
+                    state.entity_id = None
+                else:
+                    state.cancel_timer()
+                state.pending_value = None
+                state.pending_service = False
+                state.retry_at = 0
+                try:
+                    await self._async_send_external_temperature(device_id, None)
+                finally:
+                    if state.entity_id:
+                        self._schedule_external_temperature(
+                            device_id, state, self._external_temp_now() + minimum
+                        )
+                return
+
+            candidate = (
+                temperature
+                if service
+                else self._external_temp_candidate(state, refresh=refresh)
+            )
+            if (
+                candidate is None
+                or not math.isfinite(candidate * 100)
+                or round(candidate * 100) == -8000
+            ):
+                # Invalid input cannot supersede a valid deferred service request.
+                if state.pending_service:
+                    return
+                if not service:
+                    state.pending_value = None
+                if state.entity_id and (not service or not state.unsub_refresh_timer):
+                    self._schedule_external_temperature(
+                        device_id, state, now + retry_interval
+                    )
+                return
+
+            if service:
+                state.pending_service = True
+            elif not refresh:
+                state.pending_service = False
+            state.pending_value = candidate
+            sent = (
+                state.last_sent_covered is not None
+                or state.last_sent_at != 0
+                or state.last_sent_value is not None
+            )
+            earliest = state.last_sent_at + minimum if sent else now
+            deadline = state.last_sent_at + keepalive if sent else now
+            changed = candidate != state.last_sent_value or (
+                state.last_sent_covered is not None
+                and covered != state.last_sent_covered
+            )
+            if now >= max(earliest, state.retry_at) and (changed or now >= deadline):
+                try:
+                    await self._async_send_external_temperature(device_id, candidate)
+                except HomeAssistantError:
+                    # Use the remaining keep-alive budget when possible, but
+                    # keep a positive backoff even after the deadline has passed.
+                    maximum_gap = (
+                        EXTERNAL_TEMP_MAX_GAP_COVERED
+                        if covered
+                        else EXTERNAL_TEMP_MAX_GAP_UNCOVERED
+                    ).total_seconds()
+                    remaining = (
+                        state.last_sent_at + maximum_gap - self._external_temp_now()
+                    )
+                    delay = (
+                        min(retry_interval, max(1, remaining))
+                        if sent and remaining > 0
+                        else retry_interval
+                    )
+                    state.retry_at = self._external_temp_now() + delay
+                    self._schedule_external_temperature(
+                        device_id, state, state.retry_at
+                    )
+                    raise
+                state.retry_at = 0
+                # The status read may have changed the cached mode.
+                due_at = (
+                    state.last_sent_at + keepalive
+                    if covered == self._external_temp_covered(device_id)
+                    else self._external_temp_now()
+                )
+                self._schedule_external_temperature(device_id, state, due_at)
+                return
+
+            if not changed:
+                state.pending_value = None
+                state.pending_service = False
+            due_at = earliest if changed else deadline
+            self._schedule_external_temperature(
+                device_id, state, max(due_at, state.retry_at)
+            )
+
+    async def _async_send_external_temperature(
+        self, device_id: str, temp_celsius: float | None
+    ) -> None:
+        """Write and record the accepted measurement before reading back status."""
+        temp_value = -8000 if temp_celsius is None else int(round(temp_celsius * 100))
+        runtime_state = self._external_temp_states.get(device_id)
+        covered = self._external_temp_covered(device_id)
+        await self._async_execute_write(
+            self.client.send_command(device_id, [("ext_measured_rs", temp_value)]),
+            f"Failed to send external temperature to {device_id}",
+        )
         if runtime_state and self._external_temp_states.get(device_id) is runtime_state:
             runtime_state.last_sent_value = temp_celsius
-            runtime_state.last_sent_at = time.monotonic()
+            runtime_state.last_sent_at = self._external_temp_now()
+            runtime_state.last_sent_covered = covered
+            if runtime_state.pending_value == temp_celsius:
+                runtime_state.pending_value = None
+                runtime_state.pending_service = False
 
         await self._async_refresh_written_device(device_id)
 
