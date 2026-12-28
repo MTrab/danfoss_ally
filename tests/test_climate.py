@@ -5,7 +5,9 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import PRESET_HOME, HVACMode
+from homeassistant.const import UnitOfTemperature
 
 from custom_components.danfoss_ally.climate import DanfossAllyClimate
 from custom_components.danfoss_ally.const import PRESET_HOLIDAY, PRESET_PAUSE
@@ -211,7 +213,7 @@ def test_vacation_at_home_target_uses_active_setpoint() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 20.0
+    assert entity.native_target_temperature == 20.0
 
 
 def test_vacation_at_home_without_temp_set_keeps_manual_setpoint() -> None:
@@ -221,7 +223,7 @@ def test_vacation_at_home_without_temp_set_keeps_manual_setpoint() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 def test_vacation_at_home_manual_setpoint_change_reports_manual_setpoint() -> None:
@@ -238,7 +240,7 @@ def test_vacation_at_home_manual_setpoint_change_reports_manual_setpoint() -> No
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 @pytest.mark.parametrize("mode", [None, "some_future_mode"])
@@ -249,7 +251,7 @@ def test_unknown_or_missing_mode_keeps_manual_setpoint(mode: str | None) -> None
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.target_temperature == 17.0
+    assert entity.native_target_temperature == 17.0
 
 
 def test_current_temperature_prefers_external_sensor_when_radiator_is_covered() -> None:
@@ -265,7 +267,7 @@ def test_current_temperature_prefers_external_sensor_when_radiator_is_covered() 
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 19.5
+    assert entity.native_current_temperature == 19.5
 
 
 def test_current_temperature_prefers_external_sensor_when_available() -> None:
@@ -281,7 +283,7 @@ def test_current_temperature_prefers_external_sensor_when_available() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 18.5
+    assert entity.native_current_temperature == 18.5
 
 
 def test_current_temperature_prefers_ext_measured_rs_when_available() -> None:
@@ -297,7 +299,7 @@ def test_current_temperature_prefers_ext_measured_rs_when_available() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 25.0
+    assert entity.native_current_temperature == 25.0
 
 
 @requires_invalid_marker_fix
@@ -315,7 +317,7 @@ def test_current_temperature_ignores_invalid_external_sensor_marker() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 20.9
+    assert entity.native_current_temperature == 20.9
 
 
 def test_current_temperature_ignores_disabled_external_sensor_value() -> None:
@@ -331,7 +333,7 @@ def test_current_temperature_ignores_disabled_external_sensor_value() -> None:
     )
     entity = DanfossAllyClimate(coordinator, "device-1")
 
-    assert entity.current_temperature == 19.5
+    assert entity.native_current_temperature == 19.5
 
 
 @pytest.mark.asyncio
@@ -522,3 +524,23 @@ def test_hvac_action_falls_back_to_output_status_without_work_state() -> None:
     entity = DanfossAllyClimate(coordinator, "device-1")
 
     assert entity.hvac_action.value == "idle"
+
+
+def test_climate_temperature_api_compatibility() -> None:
+    device = make_device()
+    device.pop("temperature")
+    entity = DanfossAllyClimate(FakeCoordinator({"device-1": device}), "device-1")
+
+    assert entity.native_current_temperature == entity.native_target_temperature == 21.0
+
+    if hasattr(ClimateEntity, "native_temperature_unit"):
+        assert entity.native_temperature_unit == UnitOfTemperature.CELSIUS
+        assert not {
+            "_attr_temperature_unit",
+            "current_temperature",
+            "target_temperature",
+        }.intersection(vars(DanfossAllyClimate))
+    else:
+        assert entity.temperature_unit == UnitOfTemperature.CELSIUS
+        assert entity.current_temperature == 21.0
+        assert entity.target_temperature == 21.0
