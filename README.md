@@ -113,6 +113,12 @@ Depending on device type, additional entities may be available.
 
 Radiator-only entities are marked in Home Assistant by where they appear and on which devices they are created. The same goes for Icon-only entities.
 
+## Alternative local control
+
+An independent third-party project describes how to control the Danfoss Ally gateway locally via Tuya LAN: [Danfoss Ally via Tuya LAN](https://github.com/Virki-Workspace/danfoss-ally-is-tuya).
+
+This is not part of this integration. I cannot provide any support for that solution, including setup, configuration, local keys or troubleshooting. Please do not report issues with it in this repository.
+
 ## Known issues
 
 - Inconsistency between API and app, devices are not updating correctly between API and app and sometimes the devices renders offline in the app - this is a Danfoss issue and not this integration
